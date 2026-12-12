@@ -6,6 +6,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -521,14 +522,26 @@ var requirementHash = regexp.MustCompile(`--hash[=\s]+(sha256:[0-9a-f]{64})`)
 // package: zod, @scope/name, node_modules/zod, zod@^3.22.0, confluent-kafka.
 var dependencyWord = regexp.MustCompile(`@?[A-Za-z0-9][A-Za-z0-9@/._~-]*`)
 
+// pkgChanged reports whether the change may add or re-pin the package
+// name (as changedPackages normalizes it).
+func (l *libraryLookup) pkgChanged(name string) bool {
+	return l.allChanged || l.changedPkgs[name]
+}
+
 // changedPackages returns the names of the packages the change adds,
 // re-pins or replaces, normalized for both ecosystems (see pinName):
 // every word on a line the diff adds to a lockfile or manifest, and the
-// name of the entry the line is in (a lockfile's version line names no
-// package). It errs towards more: a package wrongly in it only loses its
-// doc comments.
-func (l *libraryLookup) changedPackages(diff string) map[string]bool {
+// names of the entries the line is in (a lockfile's version or hash line
+// names no package); every word on a line it deletes from one (a deleted
+// lockfile's packages fall back to another's pins); and every word of one
+// it moves or copies (the pins now govern other files). It errs towards
+// more: a package wrongly in it only loses its doc comments. known is
+// false when a dependency file the diff changes can't be read on its new
+// side, or doesn't hold the lines the diff adds: any package may be
+// re-pinned then.
+func (l *libraryLookup) changedPackages(diff string) (changed map[string]bool, known bool) {
 	out := map[string]bool{}
+	known = true
 	mark := func(s string) {
 		s = strings.Trim(s, "\"'/")
 		if i := strings.LastIndex(s, "node_modules/"); i >= 0 {
@@ -545,6 +558,11 @@ func (l *libraryLookup) changedPackages(diff string) map[string]bool {
 			}
 		}
 	}
+	markWords := func(line string) {
+		for _, w := range dependencyWord.FindAllString(line, -1) {
+			mark(w)
+		}
+	}
 
 	for p, lines := range addedLines(diff) {
 		if !isDependencyFile(p) {
@@ -553,57 +571,325 @@ func (l *libraryLookup) changedPackages(diff string) map[string]bool {
 
 		src, err := l.r.read(p)
 		if err != nil {
+			known = false
 			continue
 		}
 		all := strings.Split(string(src), "\n")
+		entries := entryChains(p, all)
 		for n := range lines {
 			if n < 1 || n > len(all) {
+				known = false
 				continue
 			}
-			for _, w := range dependencyWord.FindAllString(all[n-1], -1) {
-				mark(w)
-			}
-			for _, w := range entryNames(path.Base(p), all, n-1) {
-				mark(w)
+			markWords(all[n-1])
+			for e := entries[n-1]; e != nil; e = e.parent {
+				for _, w := range e.names {
+					mark(w)
+				}
 			}
 		}
 	}
 
+	for p, lines := range deletedLines(diff) {
+		if !isDependencyFile(p) {
+			continue
+		}
+		for _, line := range lines {
+			markWords(line)
+		}
+	}
+
+	for _, mv := range movedFiles(diff) {
+		// A copy leaves its source in place.
+		if !isDependencyFile(mv.to) && (mv.copy || !isDependencyFile(mv.from)) {
+			continue
+		}
+		src, err := l.r.repo.NewSideFile(l.r.ctx, mv.to)
+		if err != nil {
+			known = false
+			continue
+		}
+		for line := range strings.SplitSeq(string(src), "\n") {
+			markWords(line)
+		}
+	}
+
+	return out, known
+}
+
+// deletedLines returns, per file on the diff's old side, the text of the
+// lines it deletes; not a copy's, whose source stays as it was.
+func deletedLines(diff string) map[string][]string {
+	out := map[string][]string{}
+	var file string
+	inHunk, copied := false, false
+	for l := range strings.SplitSeq(diff, "\n") {
+		switch {
+		case strings.HasPrefix(l, "diff --git "):
+			file, inHunk, copied = "", false, false
+		case !inHunk && strings.HasPrefix(l, "copy from "):
+			copied = true
+		case copied:
+		case !inHunk && strings.HasPrefix(l, "--- "):
+			// As the new side's header, a/ for b/.
+			file = strings.TrimPrefix(NewFilePath("+++ "+strings.TrimPrefix(l, "--- ")), "a/")
+		case strings.HasPrefix(l, "@@ "):
+			inHunk = true
+		case inHunk && file != "" && strings.HasPrefix(l, "-"):
+			out[file] = append(out[file], l[1:])
+		}
+	}
 	return out
 }
 
-// entryNames returns the package names of the lockfile entry line i of
-// lines (of the lockfile named base) is in: a TOML lockfile's
-// [[package]] name, else the key of the nearest line above indented less.
-func entryNames(base string, lines []string, i int) []string {
-	if base == "uv.lock" || base == "poetry.lock" || base == "pdm.lock" {
-		for j := i; j >= 0; j-- {
-			if strings.TrimSpace(lines[j]) != "[[package]]" {
-				continue
+// deletedFiles returns the files the diff deletes.
+func deletedFiles(diff string) []string {
+	var out []string
+	deleted := false
+	for l := range strings.SplitSeq(diff, "\n") {
+		switch {
+		case strings.HasPrefix(l, "diff --git "):
+			deleted = false
+		case strings.HasPrefix(l, "deleted file mode "):
+			deleted = true
+		case deleted && strings.HasPrefix(l, "--- "):
+			if p := strings.TrimPrefix(NewFilePath("+++ "+strings.TrimPrefix(l, "--- ")), "a/"); p != "" {
+				out = append(out, p)
 			}
-			for _, l := range lines[j+1 : i+1] {
-				if k, v, ok := strings.Cut(l, "="); ok && strings.TrimSpace(k) == "name" {
-					return []string{strings.Trim(strings.TrimSpace(v), "\"'")}
-				}
-			}
-			return nil
+			deleted = false
 		}
-		return nil
 	}
+	return out
+}
 
-	indent := func(s string) int { return len(s) - len(strings.TrimLeft(s, " \t")) }
-	own := indent(lines[i])
-	for j := i - 1; j >= 0; j-- {
-		if strings.TrimSpace(lines[j]) == "" || indent(lines[j]) >= own {
+// move is a file the diff renames or copies.
+type move struct {
+	from, to string
+	copy     bool
+}
+
+// movedFiles returns the files the diff renames or copies, from git's
+// extended headers ("rename from <path>", "copy to <path>"), whose paths
+// git may quote.
+func movedFiles(diff string) []move {
+	var out []move
+	var from string
+	inHunk, copied := false, false
+	unquote := func(p string) string {
+		if strings.HasPrefix(p, "\"") {
+			u, err := strconv.Unquote(p)
+			if err != nil {
+				return ""
+			}
+			return u
+		}
+		return p
+	}
+	for l := range strings.SplitSeq(diff, "\n") {
+		switch {
+		case strings.HasPrefix(l, "diff --git "):
+			from, inHunk = "", false
+		case inHunk:
+		case strings.HasPrefix(l, "@@ "):
+			inHunk = true
+		case strings.HasPrefix(l, "rename from "):
+			from, copied = unquote(strings.TrimPrefix(l, "rename from ")), false
+		case strings.HasPrefix(l, "copy from "):
+			from, copied = unquote(strings.TrimPrefix(l, "copy from ")), true
+		case strings.HasPrefix(l, "rename to "), strings.HasPrefix(l, "copy to "):
+			_, to, _ := strings.Cut(l, " to ")
+			if to = unquote(to); from != "" && to != "" {
+				out = append(out, move{from, to, copied})
+			}
+		}
+	}
+	return out
+}
+
+// entry is a lockfile entry a line is in: the package names its key
+// gives, and the entry it is in.
+type entry struct {
+	names  []string
+	parent *entry
+}
+
+// entryChains returns, for each of lines (of the dependency file p), the
+// innermost lockfile entry it is in, nil for none, in one pass: a TOML
+// lockfile's [[package]] by its name; a requirements file's requirement a
+// continued line is part of; a JSON file's enclosing keys, by its
+// brackets (a Pipfile.lock hash is in "hashes", in its package's key);
+// else the lines a line is nested in by indentation, each above and
+// indented less than the one before.
+func entryChains(p string, lines []string) []*entry {
+	switch base := path.Base(p); {
+	case isRequirements(p):
+		return requirementChains(lines)
+	case base == "uv.lock" || base == "poetry.lock" || base == "pdm.lock":
+		return tomlChains(lines)
+	case jsonDependencyFiles[base]:
+		return jsonChains(lines)
+	default:
+		return indentChains(lines, base == "yarn.lock")
+	}
+}
+
+// jsonDependencyFiles are the dependency files that are JSON (bun.lock's
+// with trailing commas).
+var jsonDependencyFiles = set("package.json", "package-lock.json", "npm-shrinkwrap.json", "bun.lock", "Pipfile.lock")
+
+// requirementChains gives each line of a requirement continued with \ the
+// requirement's first line.
+func requirementChains(lines []string) []*entry {
+	out := make([]*entry, len(lines))
+	var cur *entry
+	for i, line := range lines {
+		if i > 0 && strings.HasSuffix(strings.TrimRight(lines[i-1], " \t\r"), "\\") && cur != nil {
+			out[i] = cur
 			continue
 		}
-		key := strings.TrimSpace(lines[j])
+		cur = &entry{names: dependencyWord.FindAllString(line, -1)}
+	}
+	return out
+}
+
+// tomlChains gives each line from a [[package]] table to the next the
+// table's name.
+func tomlChains(lines []string) []*entry {
+	out := make([]*entry, len(lines))
+	var cur *entry
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "[[package]]" {
+			cur = &entry{}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok && cur.names == nil && strings.TrimSpace(k) == "name" {
+			cur.names = []string{strings.Trim(strings.TrimSpace(v), "\"'")}
+		}
+		out[i] = cur
+	}
+	return out
+}
+
+// jsonChains gives each line the objects and arrays open at its start,
+// named by their keys, and the key whose value it continues, whatever the
+// layout. Keys are decoded as JSON strings; comments (bun.lock's JSONC)
+// are skipped.
+func jsonChains(lines []string) []*entry {
+	out := make([]*entry, len(lines))
+	var stack []*entry
+	var str strings.Builder
+	inString, escaped, inBlock := false, false, false
+	last, key := "", ""
+	top := func() *entry {
+		if len(stack) == 0 {
+			return nil
+		}
+		return stack[len(stack)-1]
+	}
+	named := func(key string, parent *entry) *entry {
+		return &entry{names: dependencyWord.FindAllString(key, -1), parent: parent}
+	}
+	for i, line := range lines {
+		out[i] = top()
+		if key != "" {
+			// A value on the lines after its key.
+			out[i] = named(key, out[i])
+		}
+		for j := 0; j < len(line); j++ {
+			c := line[j]
+			switch {
+			case inBlock:
+				if c == '*' && j+1 < len(line) && line[j+1] == '/' {
+					inBlock = false
+					j++
+				}
+			case inString && escaped:
+				escaped = false
+				str.WriteByte(c)
+			case inString && c == '\\':
+				escaped = true
+				str.WriteByte(c)
+			case inString && c == '"':
+				inString, last = false, jsonString(str.String())
+			case inString:
+				str.WriteByte(c)
+			case c == '/' && j+1 < len(line) && line[j+1] == '/':
+				j = len(line)
+			case c == '/' && j+1 < len(line) && line[j+1] == '*':
+				inBlock = true
+				j++
+			case c == '"':
+				inString = true
+				str.Reset()
+			case c == ':':
+				key, last = last, ""
+				// The key's own line, wherever the key was, with what
+				// the line already continues.
+				out[i] = named(key, out[i])
+			case c == '{' || c == '[':
+				stack = append(stack, named(key, top()))
+				key, last = "", ""
+			case c == '}' || c == ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+				key, last = "", ""
+			case c == ',':
+				key, last = "", ""
+			}
+		}
+	}
+	return out
+}
+
+// jsonString decodes the body of a JSON string, escapes included; one
+// that doesn't decode is kept as written (its file doesn't parse, so
+// pins nothing).
+func jsonString(raw string) string {
+	var s string
+	if json.Unmarshal([]byte(`"`+raw+`"`), &s) != nil {
+		return raw
+	}
+	return s
+}
+
+// indentChains gives each line the nearest line above indented less, and
+// so on outwards: the keys of YAML and yarn.lock entries (yarn's headers
+// read by yarnHeaderNames).
+func indentChains(lines []string, yarn bool) []*entry {
+	indent := func(s string) int { return len(s) - len(strings.TrimLeft(s, " \t")) }
+	out := make([]*entry, len(lines))
+	type open struct {
+		indent int
+		e      *entry
+	}
+	var stack []open
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		in := indent(line)
+		for len(stack) > 0 && stack[len(stack)-1].indent >= in {
+			stack = stack[:len(stack)-1]
+		}
+		var parent *entry
+		if len(stack) > 0 {
+			parent = stack[len(stack)-1].e
+		}
+		out[i] = parent
+
+		key := strings.TrimSpace(line)
 		key = strings.TrimSuffix(strings.TrimSuffix(key, "{"), " ")
 		key = strings.TrimSuffix(key, ":")
-		if base == "yarn.lock" {
-			return yarnHeaderNames(key)
+		names := dependencyWord.FindAllString(key, -1)
+		if yarn {
+			names = yarnHeaderNames(key)
 		}
-		return dependencyWord.FindAllString(key, -1)
+		stack = append(stack, open{in, &entry{names: names, parent: parent}})
 	}
-	return nil
+	return out
 }

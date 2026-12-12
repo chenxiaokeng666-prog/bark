@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -65,8 +66,7 @@ const (
 // type can't be told, a name declared more than once, and a package not
 // installed at the version the head requires.
 func LibraryPieces(ctx context.Context, diff string, repo Repo) []Piece {
-	r := newLibraryLookup(ctx, diff, repo)
-	l := newLibrary(r, diff+dependencyDiff(ctx, repo), installRoot(ctx, diff, repo))
+	r, l := newPackageLookup(ctx, diff, repo)
 
 	// Pieces ranked for the budget: functions and methods the change's
 	// code calls, then its types, then what only tests use (testify's
@@ -141,8 +141,7 @@ func LibraryPieces(ctx context.Context, diff string, repo Repo) []Piece {
 // installing them asks again until nothing new comes back. Names and
 // versions are checked to be plain ones: safe to hand to npm pack and pip.
 func LibraryPackages(ctx context.Context, diff string, repo Repo) []string {
-	r := newLibraryLookup(ctx, diff, repo)
-	l := newLibrary(r, diff+dependencyDiff(ctx, repo), installRoot(ctx, diff, repo))
+	r, l := newPackageLookup(ctx, diff, repo)
 	for _, c := range r.libraryCalls(diff) {
 		switch c.Lang {
 		case "ts":
@@ -209,33 +208,61 @@ var npmPlainVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]
 type pathsDiffer interface {
 	// PathsDiff returns the change's diff of the files pathspecs name,
 	// ignore rules aside; keep picks them by path where git can't.
-	PathsDiff(ctx context.Context, pathspecs []string, keep func(path string) bool) string
+	// ok is false when it couldn't be read whole.
+	PathsDiff(ctx context.Context, pathspecs []string, keep func(path string) bool) (diff string, ok bool)
 }
 
 // dependencyPathspecs are git pathspecs for the dependency files
-// (isDependencyFile), in any directory.
+// (isDependencyFile) and go.mod (isDiffedDependency), in any directory.
 var dependencyPathspecs = func() []string {
 	var specs []string
 	for _, name := range slices.Sorted(maps.Keys(dependencyFiles)) {
 		specs = append(specs, ":(top,glob)**/"+name)
 	}
-	return append(specs, ":(top,glob)**/*requirements*.txt", ":(top,glob)**/requirements/*.txt")
+	return append(specs, ":(top,glob)**/*requirements*.txt", ":(top,glob)**/requirements/*.txt", ":(top,glob)**/go.mod")
 }()
+
+// isDiffedDependency reports whether dependencyDiff takes p: a dependency
+// file or a go.mod (which goModChangedPaths reads).
+func isDiffedDependency(p string) bool {
+	return isDependencyFile(p) || path.Base(p) == "go.mod"
+}
 
 // dependencyDiff returns, after a newline, the change's diff of its
 // dependency files when repo can give it, for changedPackages: the review
 // diff leaves lockfiles out (Bark's default ignore rules), and a
-// lockfile-only change re-pins packages as much as a manifest's does.
+// lockfile-only change re-pins packages as much as a manifest's does, and
+// a review since an earlier one holds only the later commits' go.mod.
 // Sections also in the review diff come twice, which a set doesn't mind.
-func dependencyDiff(ctx context.Context, repo Repo) string {
-	pd, ok := repo.(pathsDiffer)
+// ok is false when repo can give it but couldn't read it whole: any
+// package may be re-pinned then.
+func dependencyDiff(ctx context.Context, repo Repo) (diff string, ok bool) {
+	pd, isPD := repo.(pathsDiffer)
+	if !isPD {
+		return "", true
+	}
+
+	d, ok := pd.PathsDiff(ctx, dependencyPathspecs, isDiffedDependency)
 	if !ok {
-		return ""
+		return "", false
 	}
-	if d := pd.PathsDiff(ctx, dependencyPathspecs, isDependencyFile); d != "" {
-		return "\n" + d
+
+	if d != "" {
+		return "\n" + d, true
 	}
-	return ""
+
+	return "", true
+}
+
+// newPackageLookup returns the lookups LibraryPieces and LibraryPackages
+// use for diff: the dependency files' diff is the change's too, so its
+// lockfiles are read on the new side, where its line numbers point.
+func newPackageLookup(ctx context.Context, diff string, repo Repo) (*related, *libraryLookup) {
+	deps, ok := dependencyDiff(ctx, repo)
+	r := newLibraryLookup(ctx, diff+deps, repo)
+	l := newLibrary(r, diff+deps, installRoot(ctx, diff, repo))
+	l.allChanged = l.allChanged || !ok
+	return r, l
 }
 
 // installRooter is a Repo whose files are a working tree's: the packages
@@ -258,10 +285,15 @@ func installRoot(ctx context.Context, diff string, repo Repo) string {
 	if !filepath.IsAbs(root) || touchesInstalled(diff) {
 		return ""
 	}
-	// Ignore rules may leave them out of diff.
-	if pd, ok := repo.(pathsDiffer); ok && touchesInstalled(pd.PathsDiff(ctx, installedPathspecs, isInstalled)) {
-		return ""
+
+	// Ignore rules may leave them out of diff; a diff that couldn't be
+	// read whole may touch them.
+	if pd, ok := repo.(pathsDiffer); ok {
+		if d, whole := pd.PathsDiff(ctx, installedPathspecs, isInstalled); !whole || touchesInstalled(d) {
+			return ""
+		}
 	}
+
 	return root
 }
 
@@ -302,9 +334,14 @@ func touchesInstalled(diff string) bool {
 // newLibrary returns a lookup of library code for diff, with the working
 // tree at root ("" for none).
 func newLibrary(r *related, diff, root string) *libraryLookup {
-	l := &libraryLookup{r: r, cache: goModCache(), changed: goModChangedPaths(diff), private: goPrivatePatterns(), pkgs: map[string]*libraryPackage{},
-		root: root, locks: map[string]pins{}, lockHashes: map[string]hashes{}, npmPkgs: map[string]*npmPackage{}, dtsFiles: map[string]*dtsFile{}}
-	l.changedPkgs = l.changedPackages(diff)
+	l := &libraryLookup{
+		r: r, cache: goModCache(), changed: goModChangedPaths(diff), private: goPrivatePatterns(), pkgs: map[string]*libraryPackage{},
+		root: root, locks: map[string]pins{}, lockHashes: map[string]hashes{}, npmPkgs: map[string]*npmPackage{}, dtsFiles: map[string]*dtsFile{},
+	}
+
+	var known bool
+	l.changedPkgs, known = l.changedPackages(diff)
+	l.allChanged = !known || !l.markMovedGoMods(diff)
 	return l
 }
 
@@ -409,8 +446,10 @@ type libraryLookup struct {
 	// .venv are: "" when there is none to read.
 	root string
 	// changedPkgs are the npm and Python packages the change adds or
-	// re-pins (see changedPackages).
+	// re-pins (see changedPackages); allChanged says any package or
+	// module may be, the dependency files' diff unknown (see pkgChanged).
 	changedPkgs map[string]bool
+	allChanged  bool
 	// locks caches lockfiles' pins by path; nil: no lockfile there.
 	locks map[string]pins
 	// lockHashes are the lockfiles' integrity hashes, by path.
@@ -519,7 +558,7 @@ func (l *libraryLookup) declPiece(pkg *libraryPackage, req goRequire, imp string
 		return Piece{}, false
 	}
 
-	withDoc := !l.changed[req.module] && !l.changed[req.path]
+	withDoc := !l.allChanged && !l.changed[req.module] && !l.changed[req.path]
 	var lines []string
 	// Positions as in the file on disk: a //line directive doesn't move
 	// them.
@@ -940,25 +979,98 @@ func (l *libraryLookup) isPrivate(module string) bool {
 	return false
 }
 
-// goModChangedPaths returns the module paths on the lines the diff adds to
-// a go.mod: modules the change adds, re-pins or replaces.
+// goModChangedPaths returns the module paths on the lines the diff adds
+// to or deletes from a go.mod: modules the change adds, re-pins or
+// replaces, and those a deleted go.mod required (its directory falls back
+// to a parent's). A copy's source, which stays, doesn't count, nor do the
+// lines a copy leaves out of it.
 func goModChangedPaths(diff string) map[string]bool {
 	out := map[string]bool{}
-	inGoMod := false
+	inGoMod, inHunk, copied := false, false, false
 	for l := range strings.SplitSeq(diff, "\n") {
 		switch {
-		case strings.HasPrefix(l, "+++ "):
-			inGoMod = path.Base(NewFilePath(l)) == "go.mod"
-		case inGoMod && strings.HasPrefix(l, "+"):
-			line, _, _ := strings.Cut(l[1:], "//")
-			for _, f := range strings.Fields(line) {
-				if validModulePath(f) {
-					out[f] = true
-				}
-			}
+		case strings.HasPrefix(l, "diff --git "):
+			inGoMod, inHunk, copied = false, false, false
+		case !inHunk && strings.HasPrefix(l, "copy from "):
+			// A copy's source stays as it was.
+			copied = true
+		case !inHunk && strings.HasPrefix(l, "--- "):
+			inGoMod = !copied && path.Base(strings.TrimPrefix(NewFilePath("+++ "+strings.TrimPrefix(l, "--- ")), "a/")) == "go.mod"
+		case !inHunk && strings.HasPrefix(l, "+++ "):
+			inGoMod = inGoMod || path.Base(NewFilePath(l)) == "go.mod"
+		case strings.HasPrefix(l, "@@ "):
+			inHunk = true
+		case inHunk && inGoMod && (strings.HasPrefix(l, "+") || strings.HasPrefix(l, "-") && !copied):
+			addModulePaths(out, l[1:])
 		}
 	}
 	return out
+}
+
+// addModulePaths adds to out the module paths on a go.mod line, quoted
+// ones too.
+func addModulePaths(out map[string]bool, line string) {
+	line, _, _ = strings.Cut(line, "//")
+	for _, f := range strings.Fields(line) {
+		if f = goModToken(f); validModulePath(f) {
+			out[f] = true
+		}
+	}
+}
+
+// goModToken returns a go.mod token as Go reads it: a quoted one ("…" or
+// `…`) unquoted, escapes decoded, or "" when it doesn't decode.
+func goModToken(f string) string {
+	if !strings.HasPrefix(f, `"`) && !strings.HasPrefix(f, "`") {
+		return f
+	}
+	u, err := strconv.Unquote(f)
+	if err != nil {
+		return ""
+	}
+	return u
+}
+
+// markMovedGoMods adds to l.changed every module path of each go.mod the
+// diff moves or copies to a go.mod (it now governs other directories),
+// and of the go.mod above each it deletes or moves away (the directory
+// falls back to that one). It reports false when a moved one can't be
+// read on the new side.
+func (l *libraryLookup) markMovedGoMods(diff string) bool {
+	isGoMod := func(p string) bool { return path.Base(p) == "go.mod" }
+	addFile := func(src []byte) {
+		for line := range strings.SplitSeq(string(src), "\n") {
+			addModulePaths(l.changed, line)
+		}
+	}
+
+	known := true
+	removed := slices.DeleteFunc(deletedFiles(diff), func(p string) bool { return !isGoMod(p) })
+	for _, mv := range movedFiles(diff) {
+		if !mv.copy && isGoMod(mv.from) {
+			removed = append(removed, mv.from)
+		}
+		if !isGoMod(mv.to) && (mv.copy || !isGoMod(mv.from)) {
+			continue
+		}
+		src, err := l.r.repo.NewSideFile(l.r.ctx, mv.to)
+		if err != nil {
+			known = false
+			continue
+		}
+		addFile(src)
+	}
+
+	for _, p := range removed {
+		for d := path.Dir(p); d != "." && d != "/"; {
+			d = path.Dir(d)
+			if src, err := l.r.read(path.Join(d, "go.mod")); err == nil {
+				addFile(src)
+				break
+			}
+		}
+	}
+	return known
 }
 
 // goRequirement returns the module the go.mod nearest above dir requires
@@ -999,10 +1111,14 @@ func goModRequirement(src []byte, imp string) (goRequire, bool) {
 		if kind == "" {
 			kind, f = f[0], f[1:]
 		}
+		// Paths may be quoted.
+		for i := range f {
+			f[i] = goModToken(f[i])
+		}
 
 		switch {
 		case kind == "require" && len(f) >= 2:
-			requires[strings.Trim(f[0], "\"")] = f[1]
+			requires[f[0]] = f[1]
 		case kind == "replace":
 			if i := slices.Index(f, "=>"); i == 1 || i == 2 {
 				replaces[strings.Join(f[:i], " ")] = strings.Join(f[i+1:], " ")
