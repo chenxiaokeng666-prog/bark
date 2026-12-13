@@ -6,7 +6,11 @@ import (
 	"maps"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/odvcencio/gotreesitter"
 	"go.yaml.in/yaml/v3"
@@ -23,11 +27,19 @@ import (
 // ("default", or "*" for import * as ns).
 type tsImport struct{ source, name string }
 
-// tsReexport is export { name as as } from 'source'.
-type tsReexport struct{ source, name, as string }
+// tsReexport is export { name as as } from 'source', or, if namespace,
+// export * as as from 'source'.
+type tsReexport struct {
+	source, name, as string
+	namespace        bool
+}
 
 // tsModule is what a TypeScript file imports and exports.
 type tsModule struct {
+	// decoded reports whether local names are kept decoded (cl\u0069ent
+	// as client), as in a declaration file, whose every name Bark reads
+	// decoded; else as written, as the repository's references are read.
+	decoded   bool
 	imports   map[string]tsImport // by local name
 	reexports []tsReexport
 	// exportAll are the modules of export * from.
@@ -36,6 +48,10 @@ type tsModule struct {
 	localExports map[string]string
 	// defaultName is the declaration export default names.
 	defaultName string
+	// hasDefault reports whether the module declares a default export in
+	// any form: export default (of a name, an anonymous declaration or an
+	// expression), export { a as default }, or a re-export as default.
+	hasDefault bool
 	// values are the identifiers passed as values, by line: arguments,
 	// array elements and property values, such as f in map(f) or { f }.
 	values map[int][]call
@@ -87,9 +103,14 @@ func readTSModule(m *tsModule, n *node, lang *gotreesitter.Language, src []byte)
 	if s := n.ChildByFieldName("source", lang); s != nil {
 		source = strings.Trim(s.Text(src), "'\"`")
 	}
+	// text returns the local name n spells: decoded, or as written; see
+	// tsModule.decoded.
 	text := func(n *node) string {
 		if n == nil {
 			return ""
+		}
+		if m.decoded {
+			return tsIdent(n.Text(src))
 		}
 		return n.Text(src)
 	}
@@ -102,16 +123,22 @@ func readTSModule(m *tsModule, n *node, lang *gotreesitter.Language, src []byte)
 			for i := 0; i < c.NamedChildCount(); i++ {
 				switch k := c.NamedChild(i); k.Type(lang) {
 				case "identifier":
-					m.imports[k.Text(src)] = tsImport{source, "default"}
+					m.imports[text(k)] = tsImport{source, "default"}
 				case "namespace_import":
-					if k.NamedChildCount() > 0 {
-						m.imports[k.NamedChild(0).Text(src)] = tsImport{source, "*"}
+					if id := firstCode(k, lang); id != nil {
+						m.imports[text(id)] = tsImport{source, "*"}
 					}
 				case "named_imports":
 					for _, s := range descendants(k, lang, "import_specifier") {
-						name, alias := text(s.ChildByFieldName("name", lang)), text(s.ChildByFieldName("alias", lang))
+						nameNode := s.ChildByFieldName("name", lang)
+						name, ok := tsExportName(nameNode, lang, src)
+						if !ok || name == "*" {
+							continue // "*" would read as import * as: unknown
+						}
+
+						alias := text(s.ChildByFieldName("alias", lang))
 						if alias == "" {
-							alias = name
+							alias = text(nameNode)
 						}
 						m.imports[alias] = tsImport{source, name}
 					}
@@ -126,10 +153,11 @@ func readTSModule(m *tsModule, n *node, lang *gotreesitter.Language, src []byte)
 			}
 		}
 		if isDefault {
+			m.hasDefault = true
 			if d := n.ChildByFieldName("declaration", lang); d != nil {
 				m.defaultName = text(d.ChildByFieldName("name", lang))
 			} else if v := n.ChildByFieldName("value", lang); v != nil && v.Type(lang) == "identifier" {
-				m.defaultName = v.Text(src)
+				m.defaultName = text(v)
 			}
 			return
 		}
@@ -137,20 +165,198 @@ func readTSModule(m *tsModule, n *node, lang *gotreesitter.Language, src []byte)
 		switch {
 		case len(clauses) > 0:
 			for _, s := range descendants(clauses[0], lang, "export_specifier") {
-				name, as := text(s.ChildByFieldName("name", lang)), text(s.ChildByFieldName("alias", lang))
-				if as == "" {
-					as = name
+				// The name is a local binding, as written, unless from
+				// names another module's export; as is this module's
+				// export name.
+				nameNode := s.ChildByFieldName("name", lang)
+				exportName, ok := tsExportName(nameNode, lang, src)
+				name := exportName
+				if source == "" {
+					name = text(nameNode)
+					ok = ok && nameNode.Type(lang) != "string"
 				}
+				as, asOK := exportName, ok
+				if a := s.ChildByFieldName("alias", lang); a != nil {
+					as, asOK = tsExportName(a, lang, src)
+				}
+
+				if !ok || !asOK {
+					// A name Bark can't read may be default: never the
+					// module itself as a synthetic default.
+					m.hasDefault = true
+					continue
+				}
+
+				if as == "default" {
+					m.hasDefault = true
+				}
+
 				if source != "" {
-					m.reexports = append(m.reexports, tsReexport{source, name, as})
+					m.reexports = append(m.reexports, tsReexport{source: source, name: name, as: as})
 				} else {
 					m.localExports[as] = name
 				}
 			}
-		case source != "" && !hasChild(n, lang, "namespace_export"):
+		case source == "":
+		case hasChild(n, lang, "namespace_export"):
+			as, ok := tsExportName(firstCode(firstNamed(n, lang, "namespace_export"), lang), lang, src)
+
+			if !ok || as == "default" {
+				m.hasDefault = true
+			}
+
+			if ok {
+				m.reexports = append(m.reexports, tsReexport{source: source, as: as, namespace: true})
+			}
+		default:
 			m.exportAll = append(m.exportAll, source)
 		}
 	}
+}
+
+// tsExportName returns the module export name n spells, its escapes
+// decoded: an identifier (d\u0065fault), or a string literal
+// (export { a as "default" }). It reports false for one that isn't a
+// valid name. Only export names are decoded, as only another module
+// looks them up; local names stay as written.
+func tsExportName(n *node, lang *gotreesitter.Language, src []byte) (string, bool) {
+	if n == nil {
+		return "", false
+	}
+
+	if n.Type(lang) != "string" {
+		text := n.Text(src)
+		if !strings.Contains(text, "\\") {
+			return text, true
+		}
+		return jsUnescape(text)
+	}
+
+	text := n.Text(src)
+	if len(text) < 2 {
+		return "", false
+	}
+	return jsUnescape(text[1 : len(text)-1])
+}
+
+// tsIdent returns the name the identifier text spells, its escapes
+// (cl\u0069ent) decoded; text that doesn't decode is returned as it is,
+// to match nothing it doesn't spell.
+func tsIdent(text string) string {
+	if !strings.Contains(text, "\\") {
+		return text
+	}
+	if s, ok := jsUnescape(text); ok {
+		return s
+	}
+	return text
+}
+
+// firstCode returns n's first named child that isn't a comment, or nil.
+func firstCode(n *node, lang *gotreesitter.Language) *node {
+	if n == nil {
+		return nil
+	}
+	for i := 0; i < n.NamedChildCount(); i++ {
+		if c := n.NamedChild(i); c.Type(lang) != "comment" {
+			return c
+		}
+	}
+	return nil
+}
+
+// jsUnescape decodes the escapes of s, a JavaScript string literal's
+// content in strict mode code (a module). It reports false for a string
+// strict mode rejects (an octal escape, a bad hex escape) and for one
+// with a lone surrogate, which no module export name holds.
+func jsUnescape(s string) (string, bool) {
+	var units []uint16
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r != '\\' {
+			units = utf16.AppendRune(units, r)
+			continue
+		}
+		if i >= len(s) {
+			return "", false
+		}
+		r, size = utf8.DecodeRuneInString(s[i:])
+		i += size
+		switch r {
+		case '\n', '\u2028', '\u2029':
+		case '\r':
+			if i < len(s) && s[i] == '\n' {
+				i++
+			}
+		case 'b':
+			units = append(units, '\b')
+		case 'f':
+			units = append(units, '\f')
+		case 'n':
+			units = append(units, '\n')
+		case 'r':
+			units = append(units, '\r')
+		case 't':
+			units = append(units, '\t')
+		case 'v':
+			units = append(units, '\v')
+		case '0':
+			if i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				return "", false
+			}
+			units = append(units, 0)
+		case '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			return "", false
+		case 'x':
+			v, err := strconv.ParseUint(s[i:min(i+2, len(s))], 16, 8)
+			if err != nil || i+2 > len(s) {
+				return "", false
+			}
+			units = append(units, uint16(v))
+			i += 2
+		case 'u':
+			var hex string
+			if strings.HasPrefix(s[i:], "{") {
+				end := strings.IndexByte(s[i:], '}')
+				if end < 2 {
+					return "", false
+				}
+				hex, i = s[i+1:i+end], i+end+1
+			} else {
+				if i+4 > len(s) {
+					return "", false
+				}
+				hex, i = s[i:i+4], i+4
+			}
+			v, err := strconv.ParseUint(hex, 16, 32)
+			if err != nil || v > unicode.MaxRune || strings.ContainsAny(hex, "+-") {
+				return "", false
+			}
+			if v > 0xFFFF {
+				units = utf16.AppendRune(units, rune(v))
+			} else {
+				units = append(units, uint16(v))
+			}
+		default:
+			units = utf16.AppendRune(units, r)
+		}
+	}
+
+	// A lone surrogate: a high one not followed by a low one, or a low one
+	// on its own.
+	for i := 0; i < len(units); i++ {
+		switch u := rune(units[i]); {
+		case u >= 0xD800 && u < 0xDC00:
+			if i+1 >= len(units) || units[i+1] < 0xDC00 || units[i+1] > 0xDFFF {
+				return "", false
+			}
+			i++
+		case u >= 0xDC00 && u <= 0xDFFF:
+			return "", false
+		}
+	}
+	return string(utf16.Decode(units)), true
 }
 
 // maxExportDepth caps how many module and name pairs a lookup visits
@@ -266,13 +472,13 @@ func (r *related) findExport(p, name string, k refKind, seen map[string]bool) []
 		return nil
 	}
 	if name == "default" {
-		if f.ts.defaultName == "" {
+		switch {
+		case f.ts.defaultName != "":
+			return r.findLocal(p, f, f.ts.defaultName, k, seen)
+		case !f.ts.hasDefault:
 			return nil
 		}
-		name = f.ts.defaultName
-	}
-	if ds := exported(f, name, k); len(ds) > 0 {
-		return ds
+		// Else export { a as default }, with or without from, below.
 	}
 	follow := func(source, name string) []decl {
 		if mod := r.resolveModule(p, source); mod != "" {
@@ -280,24 +486,52 @@ func (r *related) findExport(p, name string, k refKind, seen map[string]bool) []
 		}
 		return nil
 	}
-	if orig, ok := f.ts.localExports[name]; ok && orig != name {
-		if ds := r.findExport(p, orig, k, seen); len(ds) > 0 {
-			return ds
+	// An export list's name (export { Real as Thing }, with or without
+	// from) is Thing whatever else the file calls so.
+	if orig, ok := f.ts.localExports[name]; ok {
+		return r.findLocal(p, f, orig, k, seen)
+	}
+	for _, re := range f.ts.reexports {
+		if re.as == name {
+			if re.namespace {
+				return nil // a namespace, not a declaration
+			}
+			return follow(re.source, re.name)
 		}
+	}
+	if ds := exported(f, name, k); len(ds) > 0 {
+		return ds
 	}
 	if imp, ok := f.ts.imports[name]; ok && imp.name != "*" {
 		return follow(imp.source, imp.name)
 	}
-	for _, re := range f.ts.reexports {
-		if re.as == name {
-			return follow(re.source, re.name)
-		}
+
+	if name == "default" {
+		return nil // export * re-exports no default
 	}
+
 	for _, src := range f.ts.exportAll {
 		if ds := follow(src, name); len(ds) > 0 {
 			return ds
 		}
 	}
+	return nil
+}
+
+// findLocal finds what name refers to inside the module p, the file f: a
+// top-level declaration, or a name it imports; never one of its export
+// names (export { Fake as Local } doesn't rebind Local).
+func (r *related) findLocal(p string, f *parsedFile, name string, k refKind, seen map[string]bool) []decl {
+	if ds := exported(f, name, k); len(ds) > 0 {
+		return ds
+	}
+
+	if imp, ok := f.ts.imports[name]; ok && imp.name != "*" {
+		if mod := r.resolveModule(p, imp.source); mod != "" {
+			return r.findExport(mod, imp.name, k, seen)
+		}
+	}
+
 	return nil
 }
 

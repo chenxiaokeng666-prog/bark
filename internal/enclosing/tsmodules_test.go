@@ -95,6 +95,92 @@ func TestRelated_TypeScriptRelativeImports(t *testing.T) {
 			want: []string{"src/def.ts:1-3 definition of Thing"},
 		},
 		{
+			name: "a default export under an alias",
+			repo: fakeRepo{
+				"src/def.ts": "interface Thing {\n  a: number;\n}\nexport { Thing as default };\n",
+				"src/app.ts": "import Def from './def';\n\nexport function f(d: Def) {\n  return d.a;\n}\n",
+			},
+			want: []string{"src/def.ts:1-3 definition of Thing"},
+		},
+		{
+			name: "a re-exported default",
+			repo: fakeRepo{
+				"src/models/def.ts":   "export default interface Thing {\n  a: number;\n}\n",
+				"src/models/index.ts": "export { default } from './def';\n",
+				"src/app.ts":          "import Def from './models';\n\nexport function f(d: Def) {\n  return d.a;\n}\n",
+			},
+			want: []string{"src/models/def.ts:1-3 definition of Thing"},
+		},
+		{
+			name: "a re-export as the default",
+			repo: fakeRepo{
+				"src/models/def.ts":   "export interface Thing {\n  a: number;\n}\n",
+				"src/models/index.ts": "export { Thing as default } from './def';\n",
+				"src/app.ts":          "import Def from './models';\n\nexport function f(d: Def) {\n  return d.a;\n}\n",
+			},
+			want: []string{"src/models/def.ts:1-3 definition of Thing"},
+		},
+		{
+			name: "a default alias of an import, not of a like-named export",
+			repo: fakeRepo{
+				"src/real.ts": "export interface Real {\n  a: number;\n}\n",
+				"src/def.ts":  "import type { Real as Local } from './real';\ninterface Fake {\n  a: number;\n}\nexport { Local as default, Fake as Local };\n",
+				"src/app.ts":  "import Def from './def';\n\nexport function f(d: Def) {\n  return d.a;\n}\n",
+			},
+			want: []string{"src/real.ts:1-3 definition of Real"},
+		},
+		{
+			name: "a named alias of an import, not of a like-named export",
+			repo: fakeRepo{
+				"src/real.ts": "export interface Real {\n  a: number;\n}\n",
+				"src/def.ts":  "import type { Real as Local } from './real';\ninterface Fake {\n  a: number;\n}\nexport { Local as Thing, Fake as Local };\n",
+				"src/app.ts":  "import { Thing } from './def';\n\nexport function f(d: Thing) {\n  return d.a;\n}\n",
+			},
+			want: []string{"src/real.ts:1-3 definition of Real"},
+		},
+		{
+			name: "export default of an import, not of a like-named export",
+			repo: fakeRepo{
+				"src/real.ts": "export interface Real {\n  a: number;\n}\n",
+				"src/def.ts":  "import type { Real as Local } from './real';\ninterface Fake {\n  a: number;\n}\nexport default Local;\nexport { Fake as Local };\n",
+				"src/app.ts":  "import Def from './def';\n\nexport function f(d: Def) {\n  return d.a;\n}\n",
+			},
+			want: []string{"src/real.ts:1-3 definition of Real"},
+		},
+		{
+			name: "an export alias, not a private declaration of its name",
+			repo: fakeRepo{
+				"src/def.ts": "interface Thing {\n  fake: string;\n}\ninterface Real {\n  a: number;\n}\nexport { Real as Thing };\n",
+				"src/app.ts": "import { Thing } from './def';\n\nexport function f(d: Thing) {\n  return d.a;\n}\n",
+			},
+			want: []string{"src/def.ts:4-6 definition of Real"},
+		},
+		{
+			name: "a re-export, not a private declaration of its name",
+			repo: fakeRepo{
+				"src/real.ts":         "export interface Real {\n  a: number;\n}\n",
+				"src/models/index.ts": "interface Thing {\n  fake: string;\n}\nexport { Real as \"Th\\u0069ng\" } from '../real';\n",
+				"src/app.ts":          "import { Thing } from './models';\n\nexport function f(d: Thing) {\n  return d.a;\n}\n",
+			},
+			want: []string{"src/real.ts:1-3 definition of Real"},
+		},
+		{
+			name: "a default exported under a quoted name",
+			repo: fakeRepo{
+				"src/def.ts": "interface Thing {\n  a: number;\n}\nexport { Thing as \"default\" };\n",
+				"src/app.ts": "import Def from './def';\n\nexport function f(d: Def) {\n  return d.a;\n}\n",
+			},
+			want: []string{"src/def.ts:1-3 definition of Thing"},
+		},
+		{
+			name: "export * supplies no default",
+			repo: fakeRepo{
+				"src/models/def.ts":   "export default interface Thing {\n  a: number;\n}\n",
+				"src/models/index.ts": "export * from './def';\n",
+				"src/app.ts":          "import Def from './models';\n\nexport function f(d: Def) {\n  return d.a;\n}\n",
+			},
+		},
+		{
 			name: "an ESM import of the compiled file",
 			repo: fakeRepo{
 				"src/models/project.ts": projectTS,
@@ -163,6 +249,11 @@ func TestRelated_TypeScriptImportedFunctionValues(t *testing.T) {
 				"src/more/guards.ts": "export const guardB = async () => {\n  return false;\n};\n",
 			},
 			want: []string{"src/guards.ts:1-3 definition of guardA", "src/more/guards.ts:1-3 definition of guardB"},
+		},
+		{
+			name: "an escaped binding, imported and referenced",
+			app:  "import { createLinks as m\\u0061ke } from './links';\n\nexport function f(xs: string[][]) {\n  return xs.map(m\\u0061ke);\n}\n",
+			want: []string{"src/links.ts:1-3 definition of createLinks"},
 		},
 		{
 			name: "a property's value, under another name",
@@ -275,6 +366,30 @@ func TestRelated_TsconfigPathsBase(t *testing.T) {
 			got := findRelated(t, repo, addDiff(repo, "app/main.ts", line, line), RelatedOptions{})
 			assert.Equal(t, tt.want, labels(got))
 		})
+	}
+}
+
+func TestJSUnescape(t *testing.T) {
+	for in, want := range map[string]string{
+		`default`:       "default",
+		`def\u0061ult`:  "default",
+		`\u{64}efault`:  "default",
+		`\x64efault`:    "default",
+		`d\efault`:      "default", // a needless escape is the character
+		`\'a\"`:         `'a"`,
+		"de\\\nfault":   "default", // a line continuation
+		"de\\\r\nfault": "default",
+		`\uD83D\uDE00`:  "\U0001F600",
+		`a\0`:           "a\x00",
+		`\t\n`:          "\t\n",
+	} {
+		got, ok := jsUnescape(in)
+		assert.True(t, ok, in)
+		assert.Equal(t, want, got, in)
+	}
+	for _, in := range []string{`\uD800`, `\uDE00a`, `\u{110000}`, `\u12`, `\x6`, `\1`, `\01`, `\08`, `a\`} {
+		_, ok := jsUnescape(in)
+		assert.False(t, ok, in)
 	}
 }
 
