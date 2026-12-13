@@ -26,14 +26,17 @@
 # environment of its own and installs into .venv (--prefix): .venv's
 # python never starts, so no .pth file a wheel puts there runs. All run outside the
 # checkout, with no environment but PATH, so no token, the repository's
-# .npmrc, .yarnrc.yml or pip settings, or modules of the checkout have a
-# say. A package reached through another (a re-export, a stub) is listed
+# .npmrc, .yarnrc.yml or pip settings, the system's pip config or npm
+# registries, or modules of the checkout have a say. A package reached through another (a re-export, a stub) is listed
 # once that one is installed, so Bark is asked again, up to three times.
 #
 # A package over BARK_LIBRARY_MAX_SIZE MB (200 by default, 0 for no cap)
-# is left out, by the size the registry gives for it before it's fetched:
-# npm's tarball, the largest wheel for this platform the hashes allow. One
-# that unpacks to over ten times the cap is left out before it's unpacked.
+# is left out, by the size the registry gives for it before it's fetched
+# (npm's tarball, the largest wheel for this platform the hashes allow),
+# and by the file's once it is, which holds one whose size wasn't told. One
+# that unpacks to over ten times the cap is left out before it's unpacked,
+# or, an npm tarball whose files come out larger than its stream (sparse
+# entries, hard links), once unpacked, before it's placed.
 #
 # Never fails the job: library code is optional context.
 #
@@ -60,11 +63,13 @@ made_venv=false
 [ -e "$venv" ] || [ -L "$venv" ] && venv_taken=true || venv_taken=false
 
 # clean_in runs a command in a directory with no environment but PATH and
-# a home of its own; clean runs it in the work directory.
+# a home of its own; clean runs it in the work directory. PIP_CONFIG_FILE
+# is the one variable pip reads under --isolated: /dev/null has it read no
+# config file, the system's (/etc/pip.conf) included.
 clean_in() {
   local dir=$1
   shift
-  (cd "$dir" && env -i PATH="$PATH" HOME="$workdir/home" LANG=C.UTF-8 "$@")
+  (cd "$dir" && env -i PATH="$PATH" HOME="$workdir/home" LANG=C.UTF-8 PIP_CONFIG_FILE=/dev/null "$@")
 }
 clean() { clean_in "$workdir" "$@"; }
 
@@ -79,6 +84,16 @@ digest() {
 # npm_flags are npm pack's: the public registry, no config files but
 # empty ones, no scripts.
 npm_flags=(--registry=https://registry.npmjs.org/ "--userconfig=$workdir/user.npmrc" "--globalconfig=$workdir/global.npmrc" --ignore-scripts)
+
+# npm_pack fetches the npm package spec (name@version) into dir with npm
+# pack, from the public registry, a scoped one too: npm's builtin npmrc,
+# in its own install directory, which no flag replaces, can name another
+# registry for a scope, and that wins over --registry.
+npm_pack() {
+  local spec=$1 dir=$2 flags=("${npm_flags[@]}")
+  [[ $spec == @*/* ]] && flags+=("--${spec%%/*}:registry=https://registry.npmjs.org/")
+  clean npm pack "$spec" "${flags[@]}" --pack-destination "$dir"
+}
 
 # dest_base prints the verified checkout directory for dest ("." or a
 # repository-relative path with no symlinks along it); fails if dest isn't
@@ -147,6 +162,35 @@ unpacks_within() {
   return 1
 }
 
+# file_sizes prints the size of each file in dir, one a line, from its
+# metadata: never a name, nor a file's bytes read. Fails when a directory
+# can't be read.
+file_sizes() {
+  if find "$1" -maxdepth 0 -printf '' 2>/dev/null; then
+    find "$1" -type f -printf '%s\n'
+  else
+    find "$1" -type f -exec stat -f %z {} +
+  fi
+}
+
+# unpacked_within reports, as unpacks_within does, for what unpacked into
+# dir: by the size of each file, not the bytes the archive streams, which
+# a sparse entry or a hard link (another name to read for a file stored
+# once) makes larger. Directories the archive left unreadable are opened
+# first, as place does; one that still can't be measured is left out.
+unpacked_within() {
+  local what=$1 dir=$2 n
+  [ "$max_bytes" -eq 0 ] && return 0
+  chmod -R u+rwX "$dir" 2>/dev/null
+  # Past 18 digits, test can't compare the sum.
+  if n=$(file_sizes "$dir" 2>/dev/null | awk '{ n += $1 } END { printf "%.0f", n }') &&
+    [[ $n =~ ^[0-9]{1,18}$ ]] && [ "$n" -le "$unpack_bytes" ]; then
+    return 0
+  fi
+  echo "bark: library code: $what left out: it unpacks to over ten times library-code-max-size ($max_mb MB), or couldn't be measured" >&2
+  return 1
+}
+
 # npm_size prints the size in bytes of the npm package name's tarball at
 # version, as the registry gives it (else its unpacked size); nothing when
 # it can't tell.
@@ -209,7 +253,7 @@ npm_install() {
   placeable "$name" "$dest" || return 0
 
   dir=$(mktemp -d "$workdir/npm.XXXXXX")
-  if ! clean npm pack "$name@$version" "${npm_flags[@]}" --pack-destination "$dir" >/dev/null 2>"$dir.err"; then
+  if ! npm_pack "$name@$version" "$dir" >/dev/null 2>"$dir.err"; then
     echo "bark: library code: couldn't fetch $name@$version; the review goes on without it" >&2
     return 0
   fi
@@ -234,6 +278,7 @@ npm_install() {
     echo "bark: library code: $name@$version: couldn't unpack it; left out" >&2
     return 0
   fi
+  unpacked_within "$name@$version" "$dir/x" || return 0
   local top
   top=$(find "$dir/x" -mindepth 1 -maxdepth 1 -type d)
   if [ "$(printf '%s\n' "$top" | grep -c .)" -ne 1 ]; then
@@ -255,7 +300,7 @@ yarn_release() {
     yarn_js=none
     dir=$(mktemp -d "$workdir/yarn.XXXXXX")
     if [ -n "$version" ] &&
-      clean npm pack "@yarnpkg/cli-dist@$version" "${npm_flags[@]}" --pack-destination "$dir" >/dev/null 2>&1 &&
+      npm_pack "@yarnpkg/cli-dist@$version" "$dir" >/dev/null 2>&1 &&
       tar -xzf "$dir"/*.tgz -C "$dir" --no-same-owner 2>/dev/null && [ -f "$dir/package/bin/yarn.js" ]; then
       yarn_js="$dir/package/bin/yarn.js"
     fi
@@ -427,8 +472,8 @@ pip_each() {
 }
 
 # pip_group installs the requirement lines given, with the pip flags in
-# pip_extra: it downloads their wheels, leaves out one that unpacks to too
-# much, and installs the rest from those files.
+# pip_extra: it downloads their wheels, leaves out one over the cap or that
+# unpacks to too much, and installs the rest from those files.
 pip_extra=()
 pip_group() {
   local flags=(--isolated --no-deps --only-binary=:all: --disable-pip-version-check --no-input --quiet)
@@ -446,9 +491,15 @@ pip_group() {
   fi
   [ ${#got[@]} -eq 0 ] && return 0
 
+  # The cap again, by the file: a wheel whose size pypi_size couldn't tell
+  # got past it before the download.
   local w n
   for w in "$wheels"/*.whl; do
     [ -f "$w" ] && [ "$max_bytes" -gt 0 ] || continue
+    if ! within_cap "$(basename "$w")" "$(wc -c <"$w" | tr -d ' ')"; then
+      rm -f "$w"
+      continue
+    fi
     n=$(wheel_unpacked "$w")
     if ! [[ $n =~ ^[0-9]+$ ]] || [ "$n" -gt "$unpack_bytes" ]; then
       echo "bark: library code: $(basename "$w") left out: it unpacks to over ten times library-code-max-size ($max_mb MB), or couldn't be read" >&2
