@@ -67,15 +67,30 @@ type pyEnv struct {
 // pyLibFile is a parsed module of an installed distribution.
 type pyLibFile struct {
 	dist *pyDist
-	// module is its dotted name, rel its path in site-packages, and pkg
-	// whether it is a package's __init__.
+	// module is its dotted name, rel its path in site-packages, pkg
+	// whether it is a package's __init__, and nsInit whether that
+	// __init__ extends a namespace package (pkgutil.extend_path or
+	// pkg_resources.declare_namespace).
 	module, rel string
-	pkg         bool
+	pkg, nsInit bool
 	src         []byte
 	mod         *pyModule
 	// defs are its top-level functions and classes by name: the
 	// statement (a decorated_definition, or the definition itself).
 	defs map[string][]*node
+	// bindings are names bound by top-level assignments (e.g.
+	// storage = make_storage()), which pyExport doesn't render.
+	bindings map[string]bool
+}
+
+// hasBinding reports whether f binds name at module scope (as a
+// definition, import, or top-level assignment).
+func (f *pyLibFile) hasBinding(name string) bool {
+	if len(f.defs[name]) > 0 || f.bindings[name] || f.mod.rebound[name] {
+		return true
+	}
+	_, imported := f.mod.imported(name)
+	return imported
 }
 
 // pyTarget is what a name in a module refers to: definitions, or a
@@ -147,15 +162,44 @@ func (l *libraryLookup) pyQualified(from string, f *parsedFile, parts []string, 
 
 		middle := parts[k : len(parts)-1]
 		if imp.name == "" { // import a.b as q: q.f, q.sub.f
-			return l.pyExport(from, l.pyLoad(from, strings.Join(append([]string{imp.module}, middle...), ".")), name, 0)
+			if len(middle) == 0 {
+				return l.pyExport(from, l.pyLoad(from, imp.module), name, 0)
+			}
+			sub := strings.Join(append([]string{imp.module}, middle...), ".")
+			if m := l.pyProbe(from, sub); m != nil {
+				return l.pyExport(from, m, name, 0)
+			}
+			if parent := l.pyProbe(from, imp.module); parent == nil || (parent.nsInit && !parent.hasBinding(middle[0])) {
+				l.wantPy(from, sub)
+			}
+			return pyTarget{}
 		}
 
 		// from a import b: b a submodule (b.f), or a class (b.create).
-		if m := l.pyLoad(from, strings.Join(append([]string{imp.module, imp.name}, middle...), ".")); m != nil {
+		sub := strings.Join(append([]string{imp.module, imp.name}, middle...), ".")
+		if m := l.pyProbe(from, sub); m != nil {
 			return l.pyExport(from, m, name, 0)
 		}
 		if len(middle) == 0 {
-			return l.pyMember(l.pyExport(from, l.pyLoad(from, imp.module), imp.name, 0), name)
+			parent := l.pyLoad(from, imp.module)
+			if parent == nil {
+				// imp.module isn't installed (or is a namespace package
+				// like google.cloud): imp.module.imp.name may be its own
+				// distribution.
+				l.wantPy(from, sub)
+				return pyTarget{}
+			}
+			exp := l.pyExport(from, parent, imp.name, 0)
+			if len(exp.defs) == 0 && exp.module == nil && parent.nsInit && !parent.hasBinding(imp.name) {
+				// pkgutil/pkg_resources namespace initializer: an
+				// unbound child may live in a split distribution.
+				l.wantPy(from, sub)
+				return pyTarget{}
+			}
+			return l.pyMember(exp, name)
+		}
+		if parent := l.pyProbe(from, imp.module); parent == nil || (parent.nsInit && !parent.hasBinding(imp.name)) {
+			l.wantPy(from, sub)
 		}
 		return pyTarget{}
 	}
@@ -166,8 +210,20 @@ func (l *libraryLookup) pyQualified(from string, f *parsedFile, parts []string, 
 // pyExport returns what name in the module f is: its own definitions, or
 // what an import binds it to, followed into other modules, or what a star
 // import brings. A name both defined and imported, or imported twice,
-// isn't told.
+// isn't told. Wants encountered during speculative branches are committed
+// only if no branch resolves name.
 func (l *libraryLookup) pyExport(from string, f *pyLibFile, name string, depth int) pyTarget {
+	var wants []string
+	t := l.pyExportCollect(from, f, name, depth, &wants)
+	if len(t.defs) == 0 && t.module == nil {
+		for _, mod := range wants {
+			l.wantPy(from, mod)
+		}
+	}
+	return t
+}
+
+func (l *libraryLookup) pyExportCollect(from string, f *pyLibFile, name string, depth int, wants *[]string) pyTarget {
 	if f == nil || depth > maxPyHops {
 		return pyTarget{}
 	}
@@ -185,22 +241,44 @@ func (l *libraryLookup) pyExport(from string, f *pyLibFile, name string, depth i
 			return pyTarget{}
 		}
 		if imp.name == "" { // import x.y as name
-			if m := l.pyLoad(from, module); m != nil {
+			if m := l.pyProbe(from, module); m != nil {
 				return pyTarget{module: m}
 			}
+			*wants = append(*wants, module)
 			return pyTarget{}
 		}
-		if m := l.pyLoad(from, module+"."+imp.name); m != nil {
+		if m := l.pyProbe(from, module+"."+imp.name); m != nil {
 			return pyTarget{module: m}
 		}
-		return l.pyExport(from, l.pyLoad(from, module), imp.name, depth+1)
+		parent := l.pyProbe(from, module)
+		if parent == nil {
+			*wants = append(*wants, module, module+"."+imp.name)
+			return pyTarget{}
+		}
+		if parent == f {
+			return pyTarget{}
+		}
+		t := l.pyExportCollect(from, parent, imp.name, depth+1, wants)
+		if len(t.defs) == 0 && t.module == nil && parent.nsInit && !parent.hasBinding(imp.name) {
+			*wants = append(*wants, module+"."+imp.name)
+		}
+		return t
 	}
 
 	if strings.HasPrefix(name, "_") {
 		return pyTarget{}
 	}
 	for _, s := range f.mod.starImports {
-		if t := l.pyExport(from, l.pyLoad(from, f.absolute(s)), name, depth+1); len(t.defs) > 0 || t.module != nil {
+		mod := f.absolute(s)
+		if mod == "" {
+			continue
+		}
+		m := l.pyProbe(from, mod)
+		if m == nil {
+			*wants = append(*wants, mod)
+			continue
+		}
+		if t := l.pyExportCollect(from, m, name, depth+1, wants); len(t.defs) > 0 || t.module != nil {
 			return t
 		}
 	}
@@ -247,16 +325,16 @@ func (f *pyLibFile) absolute(module string) string {
 	return strings.Join(pkg, ".")
 }
 
-// pyLoad returns the module of the environment: its stub package's .pyi,
+// pyProbe returns the module of the environment: its stub package's .pyi,
 // its own .pyi, or its .py, the first whose distribution the lockfile
-// nearest from pins at the installed version; nil if none.
-func (l *libraryLookup) pyLoad(from, module string) *pyLibFile {
+// nearest from pins at the installed version; nil if none. Unlike pyLoad,
+// it records no want when the module isn't found (for speculative
+// submodule checks).
+func (l *libraryLookup) pyProbe(from, module string) *pyLibFile {
 	env := l.python()
-	parts := strings.Split(module, ".")
-	for _, p := range parts {
-		if !pyIdent.MatchString(p) {
-			return nil
-		}
+	parts, ok := validPyModule(module)
+	if !ok {
+		return nil
 	}
 
 	rel := strings.Join(parts, "/")
@@ -267,9 +345,38 @@ func (l *libraryLookup) pyLoad(from, module string) *pyLibFile {
 			return f
 		}
 	}
-
-	l.want(from, module, true)
 	return nil
+}
+
+// pyLoad loads module like pyProbe and records a want for it when not
+// found.
+func (l *libraryLookup) pyLoad(from, module string) *pyLibFile {
+	if f := l.pyProbe(from, module); f != nil {
+		return f
+	}
+	l.wantPy(from, module)
+	return nil
+}
+
+// wantPy records a want for module when it is a valid dotted Python
+// module name.
+func (l *libraryLookup) wantPy(from, module string) {
+	if _, ok := validPyModule(module); ok {
+		l.want(from, module, true)
+	}
+}
+
+func validPyModule(module string) ([]string, bool) {
+	if module == "" {
+		return nil, false
+	}
+	parts := strings.Split(module, ".")
+	for _, p := range parts {
+		if !pyIdent.MatchString(p) {
+			return nil, false
+		}
+	}
+	return parts, true
 }
 
 // pyDistributions returns, as "name==version hash…", the distributions pinned
@@ -367,14 +474,311 @@ func (l *libraryLookup) pyParse(env *pyEnv, rel, module string) *pyLibFile {
 	}
 
 	root := tree.RootNode()
-	f := &pyLibFile{dist: dist, module: module, rel: rel, pkg: strings.HasSuffix(rel, "/__init__.pyi") || strings.HasSuffix(rel, "/__init__.py"),
-		src: src, mod: newPyModule(), defs: pyBodyDefs(root, src)}
+	pkg := strings.HasSuffix(rel, "/__init__.pyi") || strings.HasSuffix(rel, "/__init__.py")
+	stub := strings.HasSuffix(rel, ".pyi")
+	nsInit := pkg && pyNamespaceInit(root, src, stub)
+	var bindings map[string]bool
+	if nsInit {
+		bindings = pyTopBindings(root, src, stub, true)
+	}
+	f := &pyLibFile{dist: dist, module: module, rel: rel, pkg: pkg, nsInit: nsInit,
+		src: src, mod: newPyModule(), defs: pyBodyDefs(root, src), bindings: bindings}
 	for i := 0; i < root.NamedChildCount(); i++ {
 		readPyImport(f.mod, root.NamedChild(i), lang, src)
 	}
 
 	env.files[rel] = f
 	return f
+}
+
+// pyNamespaceInit reports whether root (a package's __init__) executes,
+// at top level (try/if blocks included, never inside functions or
+// classes), __path__ = pkgutil.extend_path(__path__, __name__) or
+// pkg_resources.declare_namespace(__name__), through an import, an alias
+// of one or __import__("pkgutil"). extend_path changes nothing unless its
+// result is assigned to __path__, and extends another package with
+// another name. A name the module also binds otherwise (an assignment, a
+// definition, two different imports) can't be told to be the import at
+// the call, so a call through it doesn't count; nor in a module with a
+// non-ASCII name, which Python matches under NFKC normalization (ｅｐ is
+// ep). stub is whether root is a .pyi file (see pyTopBindings).
+func pyNamespaceInit(root *node, src []byte, stub bool) bool {
+	lang := pyLanguage()
+	imports := newPyModule()
+	var extends, declares []*node
+	var walk func(n *node)
+	walk = func(n *node) {
+		if n == nil {
+			return
+		}
+		switch n.Type(lang) {
+		case "function_definition", "class_definition", "lambda":
+			return
+		case "import_statement", "import_from_statement":
+			readPyImport(imports, n, lang, src)
+			return
+		case "assignment":
+			// a = b = value: any target may be __path__.
+			toPath, value := false, n
+			for value != nil && value.Type(lang) == "assignment" {
+				if left := value.ChildByFieldName("left", lang); left != nil && left.Type(lang) == "identifier" && left.Text(src) == "__path__" {
+					toPath = true
+				}
+				value = value.ChildByFieldName("right", lang)
+			}
+			if toPath && value != nil && value.Type(lang) == "call" {
+				extends = append(extends, value)
+			}
+		case "call":
+			declares = append(declares, n)
+		}
+		for i := 0; i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(root)
+	if len(extends) == 0 && len(declares) == 0 || !pyIdentsASCII(root, src) {
+		return false
+	}
+
+	assigned := pyTopBindings(root, src, stub, false)
+	for _, c := range extends {
+		if namespaceCallee(c, imports, assigned, lang, src) == "pkgutil.extend_path" && pyArgs(c, lang, src, "__path__", "__name__") {
+			return true
+		}
+	}
+	for _, c := range declares {
+		if namespaceCallee(c, imports, assigned, lang, src) == "pkg_resources.declare_namespace" && pyArgs(c, lang, src, "__name__") {
+			return true
+		}
+	}
+	return false
+}
+
+// pyIdentsASCII reports whether every identifier in root, function and
+// class bodies included, is ASCII.
+func pyIdentsASCII(root *node, src []byte) bool {
+	lang := pyLanguage()
+	ok := true
+	var walk func(n *node)
+	walk = func(n *node) {
+		if !ok {
+			return
+		}
+		if n.Type(lang) == "identifier" && !isASCII(n.Text(src)) {
+			ok = false
+			return
+		}
+		for i := 0; i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(root)
+	return ok
+}
+
+// isASCII reports whether s is all ASCII.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+// namespaceCallee returns the module.attribute c, a call, calls through
+// imports (f, mod.f, __import__("mod").f): "" when its name isn't one
+// imported, or is one assigned, a set of names root also binds otherwise
+// (__import__ too, the builtin unless the module binds it).
+func namespaceCallee(c *node, imports *pyModule, assigned map[string]bool, lang *gotreesitter.Language, src []byte) string {
+	fn := c.ChildByFieldName("function", lang)
+	if fn == nil {
+		return ""
+	}
+	switch fn.Type(lang) {
+	case "identifier":
+		if imp, ok := imports.imported(fn.Text(src)); ok && imp.name != "" && !assigned[fn.Text(src)] {
+			return imp.module + "." + imp.name
+		}
+	case "attribute":
+		obj, attr := fn.ChildByFieldName("object", lang), fn.ChildByFieldName("attribute", lang)
+		if obj == nil || attr == nil {
+			return ""
+		}
+		switch obj.Type(lang) {
+		case "identifier":
+			if imp, ok := imports.imported(obj.Text(src)); ok && imp.name == "" && !assigned[obj.Text(src)] {
+				return imp.module + "." + attr.Text(src)
+			}
+		case "call":
+			if assigned["__import__"] {
+				return ""
+			}
+			for local := range imports.imports {
+				if first, _, _ := strings.Cut(local, "."); first == "__import__" { // import __import__.x too
+					return ""
+				}
+			}
+			if mod := dunderImportModule(obj, lang, src); mod != "" {
+				return mod + "." + attr.Text(src)
+			}
+		}
+	}
+	return ""
+}
+
+// pyArgs reports whether c, a call, has exactly the positional arguments
+// names, each a bare name. Comments between them don't count.
+func pyArgs(c *node, lang *gotreesitter.Language, src []byte, names ...string) bool {
+	args := c.ChildByFieldName("arguments", lang)
+	if args == nil {
+		return false
+	}
+	var got []string
+	for i := 0; i < args.NamedChildCount(); i++ {
+		a := args.NamedChild(i)
+		switch a.Type(lang) {
+		case "comment":
+		case "identifier":
+			got = append(got, a.Text(src))
+		default:
+			return false
+		}
+	}
+	return slices.Equal(got, names)
+}
+
+// dunderImportModule returns the string argument of __import__("mod").
+func dunderImportModule(c *node, lang *gotreesitter.Language, src []byte) string {
+	fn := c.ChildByFieldName("function", lang)
+	args := c.ChildByFieldName("arguments", lang)
+	if fn == nil || args == nil || fn.Type(lang) != "identifier" || fn.Text(src) != "__import__" || args.NamedChildCount() < 1 {
+		return ""
+	}
+	arg := args.NamedChild(0)
+	if arg.Type(lang) != "string" {
+		return ""
+	}
+	s := arg.Text(src)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return ""
+}
+
+// pyTopBindings returns the names root, a module, binds at top level,
+// try/if/with/for blocks and what definitions evaluate there (defaults,
+// annotations, bases) included, never inside functions' or classes' bodies:
+// assignment, for, with/except … as, match capture and := targets (not a
+// comprehension's own variables),
+// function and class names (decorated ones too) and, when imports, names
+// imports bind (import a.b binds a). An annotation without a value
+// (name: T) binds nothing in a .py file; in a stub (stub, a .pyi file) it
+// declares the name.
+func pyTopBindings(root *node, src []byte, stub, imports bool) map[string]bool {
+	lang := pyLanguage()
+	out := map[string]bool{}
+	var addTarget func(n *node)
+	addTarget = func(n *node) {
+		if n == nil {
+			return
+		}
+		switch n.Type(lang) {
+		case "identifier":
+			out[n.Text(src)] = true
+		case "pattern_list", "tuple_pattern", "list_pattern", "list_splat_pattern",
+			"as_pattern_target", "tuple", "list", "parenthesized_expression", "list_splat":
+			for i := 0; i < n.NamedChildCount(); i++ {
+				addTarget(n.NamedChild(i))
+			}
+		}
+	}
+	// addCaptures records the names n, a match pattern, captures: a bare
+	// name (case x, Point(x=px)), *rest, **rest, and case … as x; not a
+	// class (Point(…)), a value (Color.RED), a keyword or _. parent is
+	// n's parent's type.
+	var addCaptures func(n *node, parent string)
+	addCaptures = func(n *node, parent string) {
+		capture := func(id *node) {
+			if id.Type(lang) == "identifier" && id.Text(src) != "_" {
+				out[id.Text(src)] = true
+			}
+		}
+		t := n.Type(lang)
+		switch t {
+		case "as_pattern", "splat_pattern":
+			for i := 0; i < n.NamedChildCount(); i++ {
+				capture(n.NamedChild(i))
+			}
+		case "dotted_name":
+			if n.NamedChildCount() == 1 && (parent == "case_pattern" || parent == "keyword_pattern") {
+				capture(n.NamedChild(0))
+			}
+			return
+		}
+		for i := 0; i < n.NamedChildCount(); i++ {
+			addCaptures(n.NamedChild(i), t)
+		}
+	}
+	var walk func(n *node)
+	walk = func(n *node) {
+		if n == nil {
+			return
+		}
+		switch n.Type(lang) {
+		// A definition's defaults, annotations and bases run in the
+		// module, its body doesn't.
+		case "function_definition", "class_definition":
+			if name := n.ChildByFieldName("name", lang); name != nil {
+				out[name.Text(src)] = true
+			}
+			walk(n.ChildByFieldName("parameters", lang))
+			walk(n.ChildByFieldName("return_type", lang))
+			walk(n.ChildByFieldName("superclasses", lang))
+			return
+		case "lambda":
+			walk(n.ChildByFieldName("parameters", lang))
+			return
+		case "import_statement", "import_from_statement":
+			if imports {
+				// import a.b binds a.
+				bind := func(local string, _ pyImport) {
+					first, _, _ := strings.Cut(local, ".")
+					out[first] = true
+				}
+				pyImports(n, lang, src, bind, func(string) {})
+			}
+			return
+		case "for_statement":
+			addTarget(n.ChildByFieldName("left", lang))
+		case "as_pattern": // with … as x, except … as x
+			addTarget(n.ChildByFieldName("alias", lang))
+		case "case_pattern":
+			addCaptures(n, "")
+			return
+		case "named_expression": // in a comprehension too (PEP 572)
+			addTarget(n.ChildByFieldName("name", lang))
+		case "assignment", "augmented_assignment":
+			r := n.ChildByFieldName("right", lang)
+			if r != nil || stub {
+				addTarget(n.ChildByFieldName("left", lang))
+			}
+			walk(n.ChildByFieldName("left", lang)) // a[(b := c)] = d
+			walk(r)                                // a = b = c, a = (b := c)
+			return
+		case "type_alias_statement":
+			if n.NamedChildCount() > 0 {
+				addTarget(n.NamedChild(0))
+			}
+			return
+		}
+		for i := 0; i < n.NamedChildCount(); i++ {
+			walk(n.NamedChild(i))
+		}
+	}
+	walk(root)
+	return out
 }
 
 // pyBodyDefs returns the functions and classes directly in block (a
@@ -635,30 +1039,388 @@ func (l *libraryLookup) python() *pyEnv {
 	}
 
 	for i, v := range venvs {
-		matches, _ := filepath.Glob(filepath.Join(v, "lib", "python3.*", "site-packages"))
-		matches2, _ := filepath.Glob(filepath.Join(v, "Lib", "site-packages"))
-		matches = append(matches, matches2...)
-		if len(matches) != 1 {
-			continue
-		}
-		if i == repoVenv {
-			if real, ok := insideDir(filepath.Join(l.root, ".venv"), matches[0]); ok && !isLink(filepath.Join(l.root, ".venv")) {
-				l.py.site = real
-				return l.py
-			}
-			continue
-		}
-		real, err := filepath.EvalSymlinks(matches[0])
-		if err != nil {
-			continue
-		}
-		if fi, err := os.Stat(real); err == nil && fi.IsDir() {
-			l.py.site = real
+		if site := pySitePackages(v, i == repoVenv); site != "" {
+			l.py.site = site
 			return l.py
 		}
 	}
 
 	return l.py
+}
+
+// pySitePackages returns the resolved site-packages directory of the
+// Python environment v, or "" when none exists, metadata disagrees with
+// the available directories, or multiple exist and the active Python
+// version/ABI can't be told with certainty. When confined is true (the
+// repository's .venv), v must not be a symlink and the chosen
+// site-packages must resolve inside v.
+func pySitePackages(v string, confined bool) string {
+	if confined && isLink(v) {
+		return ""
+	}
+	type cand struct {
+		path, real string
+		pyDirs     []string
+	}
+	var cands []cand
+	var unresolved []string
+	sawUnix := false
+	add := func(m, pyDir string) {
+		real, err := filepath.EvalSymlinks(m)
+		if err != nil {
+			unresolved = append(unresolved, pyDir)
+			return
+		}
+		if fi, err := os.Stat(real); err != nil || !fi.IsDir() {
+			unresolved = append(unresolved, pyDir)
+			return
+		}
+		for i := range cands {
+			if cands[i].real == real {
+				if pyDir != "" && !slices.Contains(cands[i].pyDirs, pyDir) {
+					cands[i].pyDirs = append(cands[i].pyDirs, pyDir)
+				}
+				return
+			}
+		}
+		var dirs []string
+		if pyDir != "" {
+			dirs = []string{pyDir}
+		}
+		cands = append(cands, cand{path: m, real: real, pyDirs: dirs})
+	}
+
+	// Enumerate lib/python3.* before descending into site-packages so a
+	// dangling python3.* directory link is still recorded as unresolved,
+	// while a real directory without site-packages is ignored.
+	libDir := filepath.Join(v, "lib")
+	if entries, err := os.ReadDir(libDir); err == nil {
+		for _, e := range entries {
+			pyDir := e.Name()
+			if !strings.HasPrefix(pyDir, "python3.") {
+				continue
+			}
+			pyPath := filepath.Join(libDir, pyDir)
+			fi, err := os.Stat(pyPath)
+			if err != nil {
+				sawUnix = true
+				unresolved = append(unresolved, pyDir)
+				continue
+			}
+			if !fi.IsDir() {
+				continue
+			}
+			site := filepath.Join(pyPath, "site-packages")
+			if _, err := os.Lstat(site); err == nil {
+				sawUnix = true
+				add(site, pyDir)
+			}
+		}
+	} else if _, lerr := os.Lstat(libDir); lerr == nil {
+		unresolved = append(unresolved, "")
+	}
+
+	winLib := filepath.Join(v, "Lib")
+	if fi, err := os.Stat(winLib); err == nil && fi.IsDir() {
+		site := filepath.Join(winLib, "site-packages")
+		if _, err := os.Lstat(site); err == nil {
+			add(site, "")
+		}
+	} else if _, lerr := os.Lstat(winLib); lerr == nil {
+		unresolved = append(unresolved, "")
+	}
+
+	if len(cands) == 0 {
+		return ""
+	}
+	// Always consult environment metadata even when only one resolved
+	// candidate remains, so a dangling active symlink or conflicting
+	// metadata can't silently validate a stale directory.
+	tag, ok := pyEnvTag(v, confined)
+	if !ok {
+		return ""
+	}
+
+	var chosen cand
+	switch {
+	case tag.minor != "":
+		if len(cands) == 1 && len(cands[0].pyDirs) == 0 && !sawUnix {
+			// Windows-only Lib/site-packages layout (versionless path).
+			if len(unresolved) > 0 {
+				return ""
+			}
+			chosen = cands[0]
+		} else {
+			if slices.ContainsFunc(unresolved, tag.matches) {
+				return ""
+			}
+			var picked []cand
+			for _, c := range cands {
+				if slices.ContainsFunc(c.pyDirs, tag.matches) {
+					picked = append(picked, c)
+				}
+			}
+			if len(picked) != 1 {
+				return ""
+			}
+			chosen = picked[0]
+		}
+	case len(cands) == 1 && len(unresolved) == 0:
+		chosen = cands[0]
+	default:
+		return ""
+	}
+
+	if confined {
+		real, ok := insideDir(v, chosen.path)
+		if !ok {
+			return ""
+		}
+		return real
+	}
+	return chosen.real
+}
+
+// pyTag records what environment metadata establishes about the active
+// Python interpreter: minor is "3.12", "3.13", etc.; abi is "" when only
+// the minor version was observed (version/version_info, conda-meta),
+// "std" for a standard binary name (python3.13), or "t" for a
+// free-threaded binary name (python3.13t).
+type pyTag struct {
+	minor string
+	abi   string
+}
+
+func (t pyTag) matches(pyDir string) bool {
+	if t.minor == "" {
+		return false
+	}
+	switch t.abi {
+	case "std":
+		return pyDir == "python"+t.minor
+	case "t":
+		return pyDir == "python"+t.minor+"t"
+	default:
+		return pyDir == "python"+t.minor || pyDir == "python"+t.minor+"t"
+	}
+}
+
+var (
+	pyMinorVersion = regexp.MustCompile(`^(3\.[0-9]+)(?:\.|a|b|rc|$)`)
+	pyBinName      = regexp.MustCompile(`^python(3\.[0-9]+)(t)?$`)
+	pyCondaMeta    = regexp.MustCompile(`^python-(3\.[0-9]+)\..*\.json$`)
+)
+
+func parsePyBinName(base string) (pyTag, bool) {
+	m := pyBinName.FindStringSubmatch(base)
+	if m == nil {
+		return pyTag{}, false
+	}
+	abi := "std"
+	if m[2] == "t" {
+		abi = "t"
+	}
+	return pyTag{minor: m[1], abi: abi}, true
+}
+
+// pyEnvTag returns the active interpreter's version/ABI tag from
+// non-executed environment metadata (pyvenv.cfg, bin/python* symlinks,
+// conda-meta); ok is false when clues disagree.
+func pyEnvTag(v string, confined bool) (pyTag, bool) {
+	cfgTag, ok := pyvenvCfgTag(v)
+	if !ok {
+		return pyTag{}, false
+	}
+	binTag, ok := pyBinSymlinkTag(v, confined)
+	if !ok {
+		return pyTag{}, false
+	}
+	condaTag, ok := pyCondaMetaTag(v, confined)
+	if !ok {
+		return pyTag{}, false
+	}
+	tag, ok := mergePyTags(cfgTag, binTag)
+	if !ok {
+		return pyTag{}, false
+	}
+	return mergePyTags(tag, condaTag)
+}
+
+func mergePyTags(a, b pyTag) (pyTag, bool) {
+	switch {
+	case a.minor == "":
+		return b, true
+	case b.minor == "":
+		return a, true
+	case a.minor != b.minor:
+		return pyTag{}, false
+	case a.abi == "":
+		return b, true
+	case b.abi == "":
+		return a, true
+	case a.abi == b.abi:
+		return a, true
+	default:
+		return pyTag{}, false
+	}
+}
+
+// mergeChainTag merges successive versioned hops along a single symlink
+// chain (e.g. python3 -> python3.13 -> python3.13t), allowing a later hop
+// to refine a standard alias to free-threaded ("t") while rejecting minor
+// changes or dropping "t".
+func mergeChainTag(prev, next pyTag) (pyTag, bool) {
+	if prev.minor == "" {
+		return next, true
+	}
+	if prev.minor != next.minor {
+		return pyTag{}, false
+	}
+	if prev.abi == "t" && next.abi == "std" {
+		return pyTag{}, false
+	}
+	return next, true
+}
+
+// pyvenvCfgTag reads version, version_info and executable from
+// v/pyvenv.cfg.
+func pyvenvCfgTag(v string) (pyTag, bool) {
+	src, ok := readInside(v, filepath.Join(v, "pyvenv.cfg"))
+	if !ok {
+		return pyTag{}, true
+	}
+	var tag pyTag
+	for line := range strings.SplitSeq(string(src), "\n") {
+		line = strings.TrimSpace(strings.TrimRight(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, val, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "version", "version_info":
+			m := pyMinorVersion.FindStringSubmatch(strings.TrimSpace(val))
+			if m == nil {
+				continue
+			}
+			var merged bool
+			tag, merged = mergePyTags(tag, pyTag{minor: m[1]})
+			if !merged {
+				return pyTag{}, false
+			}
+		case "executable":
+			hop, ok := parsePyBinName(filepath.Base(strings.TrimSpace(val)))
+			if !ok {
+				continue
+			}
+			var merged bool
+			tag, merged = mergePyTags(tag, hop)
+			if !merged {
+				return pyTag{}, false
+			}
+		}
+	}
+	return tag, true
+}
+
+// pyBinSymlinkTag inspects v/bin/python3 and v/bin/python symlink chains
+// via Readlink (never executing them or reading outside v/bin), following
+// all local in-directory links (relative or absolute) so chains like
+// python3 -> python3.13 -> python3.13t keep the final ABI.
+func pyBinSymlinkTag(v string, confined bool) (pyTag, bool) {
+	binDir := filepath.Clean(filepath.Join(v, "bin"))
+	var realBin string
+	if confined {
+		var ok bool
+		realBin, ok = insideDir(v, binDir)
+		if !ok {
+			return pyTag{}, true
+		}
+	} else {
+		realBin, _ = filepath.EvalSymlinks(binDir)
+	}
+	// inBin reports whether p, a link target not cleaned, is in bin. Its
+	// directory is resolved as the filesystem does, not cleaned: alias/..
+	// is alias's target's parent.
+	inBin := func(p string) bool {
+		i := strings.LastIndexByte(p, filepath.Separator)
+		if i < 0 {
+			return false
+		}
+		dir := p[:i]
+		if dir == binDir || (realBin != "" && dir == realBin) {
+			return true
+		}
+		if r, err := filepath.EvalSymlinks(dir); err == nil && realBin != "" && r == realBin {
+			return true
+		}
+		return false
+	}
+	var tag pyTag
+	for _, name := range []string{"python3", "python"} {
+		cur := filepath.Join(binDir, name)
+		seen := map[string]bool{filepath.Base(cur): true}
+		var chainTag pyTag
+		for range 8 {
+			target, err := os.Readlink(cur)
+			if err != nil {
+				break
+			}
+			if hop, ok := parsePyBinName(filepath.Base(target)); ok {
+				var merged bool
+				chainTag, merged = mergeChainTag(chainTag, hop)
+				if !merged {
+					return pyTag{}, false
+				}
+			}
+			next := target
+			if !filepath.IsAbs(target) {
+				next = binDir + string(filepath.Separator) + target
+			}
+			if !inBin(next) {
+				break
+			}
+			base := filepath.Base(next)
+			if base == "." || base == ".." || seen[base] {
+				break
+			}
+			seen[base] = true
+			cur = filepath.Join(binDir, base)
+		}
+		var merged bool
+		tag, merged = mergePyTags(tag, chainTag)
+		if !merged {
+			return pyTag{}, false
+		}
+	}
+	return tag, true
+}
+
+// pyCondaMetaTag reads v/conda-meta/python-3.*.json filenames.
+func pyCondaMetaTag(v string, confined bool) (pyTag, bool) {
+	metaDir := filepath.Join(v, "conda-meta")
+	if confined {
+		if _, ok := insideDir(v, metaDir); !ok {
+			return pyTag{}, true
+		}
+	}
+	entries, err := os.ReadDir(metaDir)
+	if err != nil {
+		return pyTag{}, true
+	}
+	var tag pyTag
+	for _, e := range entries {
+		if m := pyCondaMeta.FindStringSubmatch(e.Name()); m != nil {
+			var merged bool
+			tag, merged = mergePyTags(tag, pyTag{minor: m[1]})
+			if !merged {
+				return pyTag{}, false
+			}
+		}
+	}
+	return tag, true
 }
 
 // pyOwner returns the distribution whose RECORD lists rel, a path in

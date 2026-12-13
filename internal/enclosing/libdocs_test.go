@@ -2,6 +2,7 @@ package enclosing
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,8 +247,12 @@ func TestLibraryPieces_ModuleChangedByTheDiffLosesDocComments(t *testing.T) {
 func TestLibraryPieces_GoModuleRepinnedOutsideTheReviewDiff(t *testing.T) {
 	goModDiff := "diff --git a/go.mod b/go.mod\n--- a/go.mod\n+++ b/go.mod\n@@ -7,1 +7,1 @@\n-\tk8s.io/klog/v2 v2.110.0\n+\tk8s.io/klog/v2 v2.120.1 // bump\n"
 	for name, repo := range map[string]func(fakeRepo) pathsRepo{
-		"in the dependency diff": func(r fakeRepo) pathsRepo { return pathsRepo{installedRepo: installedRepo{fakeRepo: r}, deps: goModDiff} },
-		"the dependency diff cut": func(r fakeRepo) pathsRepo { return pathsRepo{installedRepo: installedRepo{fakeRepo: r}, depsCut: true} },
+		"in the dependency diff": func(r fakeRepo) pathsRepo {
+			return pathsRepo{fakeRepo: r, deps: goModDiff}
+		},
+		"the dependency diff cut": func(r fakeRepo) pathsRepo {
+			return pathsRepo{fakeRepo: r, depsCut: true}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			libCache(t)
@@ -636,8 +641,9 @@ func TestLibraryModules_LeavesOutPrivateModules(t *testing.T) {
 
 // Package hashes for the fixtures: an npm integrity, Python sha256s.
 var (
-	testSHA512 = "sha512-" + strings.Repeat("Z", 86) + "=="
-	testSHA256 = "sha256:" + strings.Repeat("e", 64)
+	testSHA512  = "sha512-" + strings.Repeat("Z", 86) + "=="
+	testSHA512b = "sha512-" + strings.Repeat("Y", 86) + "=="
+	testSHA256  = "sha256:" + strings.Repeat("e", 64)
 )
 
 func TestLibraryPackages(t *testing.T) {
@@ -674,10 +680,91 @@ func TestLibraryPackages(t *testing.T) {
 			code: "import client from \"@sendgrid/client\";\n\nclient.request({});\n", line: "client.request",
 			files: map[string]string{"package-lock.json": npmLock, "package.json": pkgJSON}, want: []string{"npm @sendgrid/client@7.7.0 " + testSHA512},
 		},
+		// The install path decides the version, though another path pins
+		// another one (node_modules/a/node_modules/dayjs).
 		{
-			name: "an npm package pinned at two versions", path: "src/run.ts",
+			name: "an npm package pinned at two versions, one at the path resolved", path: "src/run.ts",
 			code: "import dayjs from \"dayjs\";\n\ndayjs();\n", line: "dayjs()",
-			files: map[string]string{"package-lock.json": npmLock, "package.json": pkgJSON},
+			files: map[string]string{"package-lock.json": npmLock, "package.json": pkgJSON}, want: []string{"npm dayjs@1.11.10 " + testSHA512},
+		},
+		{
+			name: "a workspace override of a root pin", path: "apps/web/src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{
+				"apps/web/package.json": pkgJSON,
+				"package-lock.json": `{"lockfileVersion": 3, "packages": {"node_modules/zod": {"version": "3.22.4", "integrity": "` + testSHA512 + `"},` +
+					` "apps/web/node_modules/zod": {"version": "4.0.0", "integrity": "` + testSHA512b + `"}}}`,
+			},
+			want: []string{"npm zod@4.0.0 dir=apps/web " + testSHA512b},
+		},
+		{
+			name: "the root pin beside a workspace override", path: "src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{
+				"package.json": pkgJSON,
+				"package-lock.json": `{"lockfileVersion": 3, "packages": {"node_modules/zod": {"version": "3.22.4", "integrity": "` + testSHA512 + `"},` +
+					` "apps/web/node_modules/zod": {"version": "4.0.0", "integrity": "` + testSHA512b + `"}}}`,
+			},
+			want: []string{"npm zod@3.22.4 " + testSHA512},
+		},
+		// Only the hash of the entry at the path resolved: the same
+		// version from another registry has another artifact.
+		{
+			name: "the hash of the path resolved, not of the same version elsewhere", path: "apps/web/src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{
+				"apps/web/package.json": pkgJSON,
+				"package-lock.json": `{"lockfileVersion": 3, "packages": {"node_modules/zod": {"version": "3.22.4", "integrity": "` + testSHA512 + `"},` +
+					` "apps/web/node_modules/zod": {"version": "3.22.4", "integrity": "` + testSHA512b + `"}}}`,
+			},
+			want: []string{"npm zod@3.22.4 dir=apps/web " + testSHA512b},
+		},
+		{
+			name: "a version-1 lockfile's hash of the path resolved", path: "src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{
+				"package.json": pkgJSON,
+				"package-lock.json": `{"lockfileVersion": 1, "dependencies": {"zod": {"version": "3.22.4", "integrity": "` + testSHA512 + `"},` +
+					` "a": {"version": "1.0.0", "dependencies": {"zod": {"version": "3.22.4", "integrity": "` + testSHA512b + `"}}}}}`,
+			},
+			want: []string{"npm zod@3.22.4 " + testSHA512},
+		},
+		{
+			name: "a pnpm importer's own version and its hashes", path: "apps/web/src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{
+				"apps/web/package.json": pkgJSON,
+				"pnpm-lock.yaml": "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      zod:\n        specifier: ^3.22.0\n        version: 3.22.4\n\n" +
+					"  apps/web:\n    dependencies:\n      zod:\n        specifier: ^4.0.0\n        version: 4.0.0\n\npackages:\n\n" +
+					"  zod@3.22.4:\n    resolution: {integrity: " + testSHA512 + "}\n\n  zod@4.0.0:\n    resolution: {integrity: " + testSHA512b + "}\n",
+			},
+			want: []string{"npm zod@4.0.0 dir=apps/web " + testSHA512b},
+		},
+		// Build metadata tells two artifacts apart: only the hashes of the
+		// pin the importer names.
+		{
+			name: "a pnpm pin's hashes, not those of another build of its version", path: "src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{
+				"package.json": pkgJSON,
+				"pnpm-lock.yaml": "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      zod:\n        specifier: ^3.22.0\n        version: 3.22.4+a\n\npackages:\n\n" +
+					"  zod@3.22.4+a:\n    resolution: {integrity: " + testSHA512 + "}\n\n  zod@3.22.4+b:\n    resolution: {integrity: " + testSHA512b + "}\n",
+			},
+			want: []string{"npm zod@3.22.4 " + testSHA512},
+		},
+		{
+			name: "a yarn.lock pinning two builds of a version", path: "src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{"package.json": pkgJSON, "yarn.lock": "\"zod@^3.22.0\":\n  version \"3.22.4+a\"\n  integrity " + testSHA512 + "\n\n" +
+				"\"zod@^3.20.0\":\n  version \"3.22.4+b\"\n  integrity " + testSHA512b + "\n"},
+		},
+		// Without install paths the version is unknown when several are
+		// pinned.
+		{
+			name: "a yarn.lock pinning two versions", path: "src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{"package.json": pkgJSON, "yarn.lock": "\"zod@^3.22.0\":\n  version \"3.22.4\"\n  integrity " + testSHA512 + "\n\n" +
+				"\"zod@^3.20.0\":\n  version \"3.20.0\"\n  integrity " + testSHA512b + "\n"},
 		},
 		{
 			name: "an npm package pinned at a path", path: "src/run.ts",
@@ -753,15 +840,47 @@ func TestLibraryPackages(t *testing.T) {
 			files: map[string]string{"requirements.txt": "sentry-arroyo==2.28.0\n", "app/__init__.py": ""},
 			want:  []string{"pypi sentry-arroyo==2.28.0"},
 		},
+		{
+			name: "a subproject package-lock.json emits dir=<subproject>", path: "apps/web/src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{
+				"apps/web/package.json":      pkgJSON,
+				"apps/web/package-lock.json": `{"lockfileVersion": 3, "packages": {"node_modules/zod": {"version": "3.22.4", "integrity": "` + testSHA512 + `"}}}`,
+			},
+			want: []string{"npm zod@3.22.4 dir=apps/web " + testSHA512},
+		},
+		{
+			name: "a root workspace pin emits dir=<workspace>", path: "apps/web/src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{
+				"apps/web/package.json": pkgJSON,
+				"package-lock.json":     `{"lockfileVersion": 3, "packages": {"apps/web/node_modules/zod": {"version": "3.22.4", "integrity": "` + testSHA512 + `"}}}`,
+			},
+			want: []string{"npm zod@3.22.4 dir=apps/web " + testSHA512},
+		},
+		{
+			name: "a nested-only pin is not requested for a direct source import", path: "apps/web/src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{
+				"apps/web/package.json":      pkgJSON,
+				"apps/web/package-lock.json": `{"lockfileVersion": 3, "packages": {"node_modules/bar/node_modules/zod": {"version": "3.22.4", "integrity": "` + testSHA512 + `"}}}`,
+			},
+		},
+		{
+			name: "a subproject directory with unsafe characters is skipped", path: "my app/src/run.ts",
+			code: "import { z } from \"zod\";\n\nz.string();\n", line: "z.string()",
+			files: map[string]string{
+				"my app/package.json":      pkgJSON,
+				"my app/package-lock.json": `{"lockfileVersion": 3, "packages": {"node_modules/zod": {"version": "3.22.4", "integrity": "` + testSHA512 + `"}}}`,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("VIRTUAL_ENV", "")
 			t.Setenv("CONDA_PREFIX", "")
 			repo := fakeRepo{tt.path: tt.code}
-			for p, c := range tt.files {
-				repo[p] = c
-			}
+			maps.Copy(repo, tt.files)
 			first, last := lineOf(t, tt.code, tt.line), strings.Count(strings.TrimRight(tt.code, "\n"), "\n")+1
 
 			got := LibraryPackages(t.Context(), addDiff(repo, tt.path, first, last), installedRepo{repo, t.TempDir()})
@@ -798,6 +917,83 @@ func TestLibraryPackages_InstalledLeftOut(t *testing.T) {
 	got := LibraryPackages(t.Context(), addDiff(repo, "app/run.py", n, n), installedRepo{repo, root})
 
 	assert.Empty(t, got)
+}
+
+// Speculative submodule probes (from flask import session; session.get(),
+// from .api import get inside requests/__init__.py, import flask;
+// flask.session.get()) must not record false wants for uninstalled
+// packages, while uninstalled namespace packages (from google.cloud import
+// storage) are still wanted even when a .venv exists.
+func TestLibraryPackages_PythonSpeculativeProbesNoFalseWants(t *testing.T) {
+	root, site, repo := pyLibrary(t)
+	writeFiles(t, site, map[string]string{
+		"flask/__init__.py":                 "from .globals import session\n",
+		"flask/globals.py":                  "session = object()\n",
+		"flask-3.0.0.dist-info/RECORD":      "flask/__init__.py,,\nflask/globals.py,,\n",
+		"starlib/__init__.py":               "from .missing_opt import *\nfrom .nested import *\nfrom .real import *\n",
+		"starlib/nested.py":                 "from .missing_deep import *\n",
+		"starlib/real.py":                   "def go():\n    return 1\n",
+		"starlib-1.0.0.dist-info/RECORD":    "starlib/__init__.py,,\nstarlib/nested.py,,\nstarlib/real.py,,\n",
+		"acme/cloud/__init__.py":            "from pkgutil import extend_path as ep\n__path__ = ep(__path__, __name__)\nbound = object()\n",
+		"acme_cloud-1.0.0.dist-info/RECORD": "acme/cloud/__init__.py,,\n",
+		"notns/__init__.py":                 "import pkgutil\ndef helper():\n    pkgutil.extend_path(__path__, __name__)\nrouter = object()\nrouter.extend_path(__path__, __name__)\n",
+		"notns-1.0.0.dist-info/RECORD":      "notns/__init__.py,,\n",
+	})
+	repo["uv.lock"] += "\n[[package]]\nname = \"flask\"\nversion = \"3.0.0\"\n" +
+		"\n[[package]]\nname = \"flask-session\"\nversion = \"0.8.0\"\n" +
+		"\n[[package]]\nname = \"flask-globals-session\"\nversion = \"0.1.0\"\n" +
+		"\n[[package]]\nname = \"requests-api-get\"\nversion = \"1.0.0\"\n" +
+		"\n[[package]]\nname = \"confluent-kafka-consumer\"\nversion = \"1.0.0\"\n" +
+		"\n[[package]]\nname = \"starlib\"\nversion = \"1.0.0\"\n" +
+		"\n[[package]]\nname = \"starlib-missing-opt\"\nversion = \"1.0.0\"\n" +
+		"\n[[package]]\nname = \"starlib-missing-deep\"\nversion = \"1.0.0\"\n" +
+		"\n[[package]]\nname = \"acme-cloud\"\nversion = \"1.0.0\"\n" +
+		"\n[[package]]\nname = \"acme-cloud-storage\"\nversion = \"1.0.0\"\n" +
+		"\n[[package]]\nname = \"acme-cloud-bound\"\nversion = \"1.0.0\"\n" +
+		"\n[[package]]\nname = \"notns\"\nversion = \"1.0.0\"\n" +
+		"\n[[package]]\nname = \"notns-missing\"\nversion = \"1.0.0\"\n" +
+		"\n[[package]]\nname = \"google-cloud-storage\"\nversion = \"2.14.0\"\n"
+
+	t.Run("installed package attributes and recursive star-import branches record no false wants", func(t *testing.T) {
+		code := "import requests\nimport flask\nfrom flask import session\nfrom confluent_kafka import Consumer\nimport starlib\n\n\ndef run():\n" +
+			"    requests.get(\"u\")\n    session.get(\"k\")\n    flask.session.get(\"k\")\n    Consumer.poll(None)\n    starlib.go()\n"
+		repo["app/run.py"] = code
+		first, last := lineOf(t, code, "requests.get"), lineOf(t, code, "starlib.go")
+
+		got := LibraryPackages(t.Context(), addDiff(repo, "app/run.py", first, last), installedRepo{repo, root})
+
+		assert.Empty(t, got)
+	})
+
+	t.Run("uninstalled namespace package is still wanted when .venv exists", func(t *testing.T) {
+		code := "from google.cloud import storage\n\n\ndef run():\n    storage.Client()\n"
+		repo["app/run.py"] = code
+		n := lineOf(t, code, "storage.Client")
+
+		got := LibraryPackages(t.Context(), addDiff(repo, "app/run.py", n, n), installedRepo{repo, root})
+
+		assert.Equal(t, []string{"pypi google-cloud-storage==2.14.0"}, got)
+	})
+
+	t.Run("installed pkgutil namespace initializer wants unbound split distribution but not bound attributes", func(t *testing.T) {
+		code := "from acme.cloud import storage, bound\n\n\ndef run():\n    storage.Client()\n    bound.run()\n"
+		repo["app/run.py"] = code
+		first, last := lineOf(t, code, "storage.Client"), lineOf(t, code, "bound.run")
+
+		got := LibraryPackages(t.Context(), addDiff(repo, "app/run.py", first, last), installedRepo{repo, root})
+
+		assert.Equal(t, []string{"pypi acme-cloud-storage==1.0.0"}, got)
+	})
+
+	t.Run("unrelated extend_path calls do not classify a regular package as a namespace", func(t *testing.T) {
+		code := "from notns import missing\n\n\ndef run():\n    missing.run()\n"
+		repo["app/run.py"] = code
+		n := lineOf(t, code, "missing.run")
+
+		got := LibraryPackages(t.Context(), addDiff(repo, "app/run.py", n, n), installedRepo{repo, root})
+
+		assert.Empty(t, got)
+	})
 }
 
 func TestTouchesInstalled(t *testing.T) {

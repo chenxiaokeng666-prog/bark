@@ -128,11 +128,14 @@ func LibraryPieces(ctx context.Context, diff string, repo Repo) []Piece {
 
 // LibraryPackages returns the npm and Python packages LibraryPieces
 // looked for, for the diff, and didn't find installed: "npm name@version
-// hash…" and "pypi name==version hash…", at the one version the lockfile
-// nearest the calling file pins (none when it pins several, or none),
-// with the hashes it records for that version, which the package fetched
-// should match, or a public package by a private one's name could be
-// fetched: npm's sha512 integrity, yarn:<checksum> from yarn 2 on (of
+// [dir=<dir>] hash…" and "pypi name==version hash…". An npm package is
+// at the version, and with the hashes, of the entry the nearest
+// lockfile's install path or dependency edge resolves it to (see
+// npmInstallDir; without either, the one version it pins, none when
+// several); a Python distribution at the one version the nearest lockfile
+// pins, with the hashes it records for it. The package fetched should
+// match one of the hashes, or a public package by a private one's name
+// could be fetched: npm's sha512 integrity, yarn:<checksum> from yarn 2 on (of
 // yarn's zip of it), a Python file's sha256. Without one (requirements
 // without --hash, or only a weak sha1) the line ends at the version. A Python module
 // is matched to the distributions whose names it may be installed by
@@ -159,11 +162,18 @@ func LibraryPackages(ctx context.Context, diff string, repo Repo) []string {
 	}
 	for _, w := range l.wants {
 		if !w.python {
-			vs := l.pinVersions(w.from, w.name, false)
-			if len(vs) != 1 || !npmName.MatchString(w.name) || !npmPlainVersion.MatchString(npmVersion(vs[0])) {
+			t, ok := l.npmInstallDir(w)
+			if !ok || !npmName.MatchString(w.name) || !npmPlainVersion.MatchString(npmVersion(t.version)) {
 				continue
 			}
-			add(strings.Join(append([]string{"npm", w.name + "@" + npmVersion(vs[0])}, strongHashes(l.pinHashes(w.from, w.name, vs[0], false), npmIntegrity)...), " "))
+			parts := []string{"npm", w.name + "@" + npmVersion(t.version)}
+			if t.dir != "." {
+				if !validNpmRelDir(t.dir) {
+					continue
+				}
+				parts = append(parts, "dir="+t.dir)
+			}
+			add(strings.Join(append(parts, strongHashes(t.hashes, npmIntegrity)...), " "))
 			continue
 		}
 		for _, d := range l.pyDistributions(w.from, w.name) {
@@ -202,7 +212,24 @@ func strongHashes(hs []string, re *regexp.Regexp) []string {
 }
 
 // npmPlainVersion is a registry version: no tag, range, URL or path.
-var npmPlainVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
+var (
+	npmPlainVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$`)
+	npmRelDir       = regexp.MustCompile(`^[A-Za-z0-9._~@-]+(/[A-Za-z0-9._~@-]+)*$`)
+)
+
+// validNpmRelDir reports whether dir is a plain repository-relative path
+// safe to hand to install-library-packages.sh as dir=<dir>.
+func validNpmRelDir(dir string) bool {
+	if !npmRelDir.MatchString(dir) {
+		return false
+	}
+	for seg := range strings.SplitSeq(dir, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, "-") {
+			return false
+		}
+	}
+	return true
+}
 
 // pathsDiffer is a Repo that can diff files its review diff may leave out.
 type pathsDiffer interface {
@@ -336,7 +363,7 @@ func touchesInstalled(diff string) bool {
 func newLibrary(r *related, diff, root string) *libraryLookup {
 	l := &libraryLookup{
 		r: r, cache: goModCache(), changed: goModChangedPaths(diff), private: goPrivatePatterns(), pkgs: map[string]*libraryPackage{},
-		root: root, locks: map[string]pins{}, lockHashes: map[string]hashes{}, npmPkgs: map[string]*npmPackage{}, dtsFiles: map[string]*dtsFile{},
+		root: root, locks: map[string]pins{}, lockHashes: map[string]hashes{}, lockPaths: map[string]lockPathPins{}, npmPkgs: map[string]*npmPackage{}, dtsFiles: map[string]*dtsFile{},
 	}
 
 	var known bool
@@ -454,6 +481,8 @@ type libraryLookup struct {
 	locks map[string]pins
 	// lockHashes are the lockfiles' integrity hashes, by path.
 	lockHashes map[string]hashes
+	// lockPaths are the npm lockfiles' install-path pins, by path.
+	lockPaths map[string]lockPathPins
 	// npmPkgs caches installed npm packages by directory, and dtsFiles
 	// their parsed declaration files; nil: none to read.
 	npmPkgs  map[string]*npmPackage
@@ -471,16 +500,28 @@ type libraryLookup struct {
 }
 
 // libraryWant is a package looked up from the file from and not found
-// installed: an npm package by name, or a Python module.
+// installed: an npm package by name, or a Python module. startDir and
+// fromPkg are set for npm packages reached from another installed
+// package (npmFromPackage).
 type libraryWant struct {
-	from, name string
-	python     bool
+	from, name        string
+	startDir, fromPkg string
+	python            bool
 }
 
 // want records the package name (a Python module when python) as looked
 // up from the file from and not installed.
 func (l *libraryLookup) want(from, name string, python bool) {
-	w := libraryWant{from, name, python}
+	l.addWant(libraryWant{from: from, name: name, python: python})
+}
+
+// wantNpmFrom records an npm package looked up from another installed
+// package at startDir (fromPkg = "name@version") and not found installed.
+func (l *libraryLookup) wantNpmFrom(from, startDir, fromPkg, name string) {
+	l.addWant(libraryWant{from: from, name: name, startDir: startDir, fromPkg: fromPkg})
+}
+
+func (l *libraryLookup) addWant(w libraryWant) {
 	if !slices.Contains(l.wants, w) {
 		l.wants = append(l.wants, w)
 	}
@@ -1011,7 +1052,7 @@ func goModChangedPaths(diff string) map[string]bool {
 // ones too.
 func addModulePaths(out map[string]bool, line string) {
 	line, _, _ = strings.Cut(line, "//")
-	for _, f := range strings.Fields(line) {
+	for f := range strings.FieldsSeq(line) {
 		if f = goModToken(f); validModulePath(f) {
 			out[f] = true
 		}
