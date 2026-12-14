@@ -105,6 +105,33 @@ func TestRelated_InferredType(t *testing.T) {
 	assert.Equal(t, []string{"src/app/store.ts:3-5 definition of selected", "src/models/project.ts:1-4 definition of Project"}, labels(got))
 }
 
+// A class's bases are in its signature, followed one step further,
+// however the base is written: in JavaScript the class_heritage's own
+// expression (its grammar has no extends_clause), past a comment, a
+// namespace or parentheses. Where the base is ns's, the bare name is
+// another class's, so only the qualified lookup finds Base.
+func TestRelated_ClassBase(t *testing.T) {
+	for _, ext := range []string{".ts", ".js"} {
+		for _, base := range []string{"Base", "ns.Base", "(ns).Base", "/* shared */ Base", "(Base)"} {
+			t.Run(ext+" "+base, func(t *testing.T) {
+				bare := "Base"
+				if strings.Contains(base, "ns") {
+					bare = "Other as Base"
+				}
+				repo := fakeRepo{
+					"src/base" + ext: "export class Base {\n  load() {\n    return 1;\n  }\n}\nexport class Other {}\n",
+					"src/sub" + ext:  "import { " + bare + " } from './base';\nimport * as ns from './base';\n\nexport class Sub extends " + base + " {}\n",
+					"src/use" + ext:  "import { Sub } from './sub';\n\nexport function viaSub() {\n  const s = new Sub();\n  return s;\n}\n",
+				}
+
+				got := findRelated(t, repo, addDiff(repo, "src/use"+ext, 4, 5), RelatedOptions{})
+
+				assert.Equal(t, []string{"src/sub" + ext + ":4-4 definition of Sub", "src/base" + ext + ":1-5 definition of Base"}, labels(got))
+			})
+		}
+	}
+}
+
 // Of a long type, the members the change uses are shown.
 func TestRelated_MembersOfLongTypes(t *testing.T) {
 	var b strings.Builder
