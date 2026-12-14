@@ -38,13 +38,6 @@ import (
 
 const gitTimeout = 30 * time.Second
 
-// How long a model call may take when llm_timeout isn't set: a review and
-// its check, and a commit message or PR description.
-const (
-	defaultReviewTimeout = 5 * time.Minute
-	defaultTextTimeout   = 3 * time.Minute
-)
-
 // ReviewOptions configures the plain text review runner.
 type ReviewOptions struct {
 	Diff         *string
@@ -366,7 +359,7 @@ func RunReview(opts ReviewOptions) error {
 	}
 	client = redact.Wrap(client, os.Stderr)
 
-	llmCtx, llmCancel := context.WithTimeout(context.Background(), opts.Config.GetLLMTimeout(defaultReviewTimeout))
+	llmCtx, llmCancel := context.WithTimeout(context.Background(), opts.Config.GetLLMTimeout(config.DefaultLLMTimeout))
 	defer llmCancel()
 
 	model, _ := opts.Config.GetLLMModel()
@@ -465,7 +458,7 @@ func RunReview(opts ReviewOptions) error {
 		checkReview.Threads = toCheck
 
 		checkFn = func(events []findings.Event) ([]findings.Event, int) {
-			events, checked, fixed = checkFindings(checkReview, events, meter, opts.Config.GetLLMTimeout(defaultReviewTimeout))
+			events, checked, fixed = checkFindings(checkReview, events, meter, opts.Config.GetLLMTimeout(config.DefaultLLMTimeout))
 			return events, checked
 		}
 	}
@@ -861,7 +854,7 @@ func RunCommit(opts CommitOptions) error {
 	}
 	defer printCost(meter)
 
-	llmCtx, llmCancel := context.WithTimeout(context.Background(), opts.Config.GetLLMTimeout(defaultTextTimeout))
+	llmCtx, llmCancel := context.WithTimeout(context.Background(), opts.Config.GetLLMTimeout(config.DefaultTextTimeout))
 	defer llmCancel()
 
 	result, err := client.Generate(llmCtx, commitSystem, prompt.FormatCommitContent(branch, diff))
@@ -917,7 +910,7 @@ func RunPR(opts PROptions) error {
 	}
 	defer printCost(meter)
 
-	llmCtx, llmCancel := context.WithTimeout(context.Background(), opts.Config.GetLLMTimeout(defaultTextTimeout))
+	llmCtx, llmCancel := context.WithTimeout(context.Background(), opts.Config.GetLLMTimeout(config.DefaultTextTimeout))
 	defer llmCancel()
 
 	result, err := client.Generate(llmCtx, prSystem, content)
@@ -1081,8 +1074,14 @@ func checkFindings(r check.Review, events []findings.Event, meter *prices.Meter,
 	}
 
 	// The intro and verdict were written before the check; rewrite them so
-	// they don't demand fixes for doubted findings.
-	revised, ok, err := r.Revise(ctx, res.Events)
+	// they don't demand fixes for doubted findings. The rewrite is a call
+	// of its own, with a timeout of its own.
+	if r.Revises(res.Events) {
+		fmt.Fprintln(os.Stderr, "bark: rewriting the intro and verdict to match the checked findings...")
+	}
+	reviseCtx, reviseCancel := context.WithTimeout(context.Background(), timeout)
+	defer reviseCancel()
+	revised, ok, err := r.Revise(reviseCtx, res.Events)
 	meter.Mark("verdict rewrite")
 	switch {
 	case err != nil:

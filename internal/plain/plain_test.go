@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ionut-t/bark/v2/internal/check"
@@ -843,6 +844,80 @@ func TestCheckFindingsNoCallForThreadsFixedElsewhereAlone(t *testing.T) {
 	assert.Nil(t, fixed)
 }
 
+// slowLLM answers each call with the next of outputs after the matching
+// delay, or fails once ctx is done first.
+type slowLLM struct {
+	emptyLLM
+	calls   *int
+	delays  []time.Duration
+	outputs []string
+}
+
+func (s slowLLM) Generate(ctx context.Context, _, _ string) (llm.Response, error) {
+	i := *s.calls
+	*s.calls++
+	select {
+	case <-time.After(s.delays[i]):
+		return llm.Response{Content: s.outputs[i]}, nil
+	case <-ctx.Done():
+		return llm.Response{}, ctx.Err()
+	}
+}
+
+// The verdict rewrite is a model call of its own and gets a timeout of its
+// own: a check that takes most of the timeout doesn't leave the rewrite
+// too little time. It says it's starting, so a slow one isn't silence.
+func TestCheckFindingsRewriteGetsItsOwnTimeout(t *testing.T) {
+	stderr := captureStderr(t, func() {
+		synctest.Test(t, func(t *testing.T) {
+			events := []findings.Event{
+				{Finding: &findings.Finding{File: "a.go", Line: 1, Severity: findings.Low, Title: "A"}},
+				{Verdict: "Fix A."},
+			}
+			calls := 0
+			r := check.Review{
+				Client: slowLLM{
+					calls:   &calls,
+					delays:  []time.Duration{3 * time.Minute, 2 * time.Minute},
+					outputs: []string{`{"id":1,"verdict":"drop","reason":"No."}`, `{"type":"verdict","text":"Fine."}`},
+				},
+				Persona: "You are Linus.",
+			}
+			got, checked, _ := checkFindings(r, events, nil, 4*time.Minute)
+			assert.Equal(t, 1, checked)
+			assert.Equal(t, 2, calls, "the check and the rewrite")
+			require.Len(t, got, 2)
+			assert.Equal(t, "No.", got[0].Finding.Doubt)
+			assert.Equal(t, "Fine.", got[1].Verdict, "the rewrite finished in its own 4 minutes")
+		})
+	})
+	assert.Contains(t, stderr, "bark: rewriting the intro and verdict to match the checked findings...\n"+
+		"bark: rewrote the intro and verdict to match the checked findings\n")
+}
+
+// A streamed review has no persona to rewrite with, so a doubted finding
+// leads to no rewrite and no line announcing one.
+func TestCheckFindingsNoRewriteNoAnnouncement(t *testing.T) {
+	stderr := captureStderr(t, func() {
+		events := []findings.Event{
+			{Finding: &findings.Finding{File: "a.go", Line: 1, Severity: findings.Low, Title: "A"}},
+			{Verdict: "Fix A."},
+		}
+		calls := 0
+		r := check.Review{
+			Client: slowLLM{
+				calls:   &calls,
+				delays:  []time.Duration{0},
+				outputs: []string{`{"id":1,"verdict":"drop","reason":"No."}`},
+			},
+		}
+		_, checked, _ := checkFindings(r, events, nil, time.Minute)
+		assert.Equal(t, 1, checked)
+		assert.Equal(t, 1, calls, "the check only")
+	})
+	assert.NotContains(t, stderr, "rewriting")
+}
+
 func TestSkipPost(t *testing.T) {
 	t.Parallel()
 
@@ -1264,6 +1339,15 @@ func TestRunCommitAndPR_LLMTimeout(t *testing.T) {
 			assert.Less(t, time.Since(start), 30*time.Second)
 		})
 	}
+}
+
+// Without llm_timeout a review and its check get 10 minutes each: a
+// claude-sonnet-5-5 review of a large PR took over 5. A commit message or PR
+// description is much shorter and keeps 3.
+func TestDefaultLLMTimeouts(t *testing.T) {
+	cfg := config.New("", config.Data{})
+	assert.Equal(t, 10*time.Minute, cfg.GetLLMTimeout(config.DefaultLLMTimeout), "review and check")
+	assert.Equal(t, 3*time.Minute, cfg.GetLLMTimeout(config.DefaultTextTimeout), "commit message and PR description")
 }
 
 func TestDryRun(t *testing.T) {
