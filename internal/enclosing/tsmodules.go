@@ -36,9 +36,10 @@ type tsReexport struct {
 
 // tsModule is what a TypeScript file imports and exports.
 type tsModule struct {
-	// decoded reports whether local names are kept decoded (cl\u0069ent
+	// decoded reports whether local names are decoded here (cl\u0069ent
 	// as client), as in a declaration file, whose every name Bark reads
-	// decoded; else as written, as the repository's references are read.
+	// decoded; else as written: a repository file's names were decoded
+	// before it was parsed (see respell).
 	decoded   bool
 	imports   map[string]tsImport // by local name
 	reexports []tsReexport
@@ -217,8 +218,8 @@ func readTSModule(m *tsModule, n *node, lang *gotreesitter.Language, src []byte)
 // tsExportName returns the module export name n spells, its escapes
 // decoded: an identifier (d\u0065fault), or a string literal
 // (export { a as "default" }). It reports false for one that isn't a
-// valid name. Only export names are decoded, as only another module
-// looks them up; local names stay as written.
+// valid name. A string's escapes are decoded only here: parse decodes
+// only identifiers.
 func tsExportName(n *node, lang *gotreesitter.Language, src []byte) (string, bool) {
 	if n == nil {
 		return "", false
@@ -251,6 +252,37 @@ func tsIdent(text string) string {
 	}
 	return text
 }
+
+// tsSpelling returns the name the identifier n spells, its escapes
+// decoded (R\u0065dis, caf\u{e9}, #c\u0061che), and whether that is a
+// keyword; see respell. Escapes in strings, templates and comments aren't
+// in identifiers, and stay.
+func tsSpelling(n *node, lang *gotreesitter.Language, src []byte) (name string, keyword, ok bool) {
+	if !strings.HasSuffix(n.Type(lang), "identifier") {
+		return "", false, false
+	}
+	text := n.Text(src)
+	if !strings.Contains(text, `\`) {
+		return "", false, false
+	}
+	name, ok = jsUnescape(text)
+	bare := strings.TrimPrefix(name, "#") // a private name
+	if !ok || !isIdent(bare) {
+		return "", false, false
+	}
+	return name, jsKeywords[bare], true
+}
+
+// jsKeywords are JavaScript's and TypeScript's reserved words and the
+// contextual keywords their grammars read as keywords in some places:
+// spelled out, an escaped one may change how the code parses.
+var jsKeywords = set("break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
+	"else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof",
+	"new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while",
+	"with", "yield", "await", "let", "static", "implements", "interface", "package", "private", "protected",
+	"public", "async", "of", "get", "set", "as", "from", "type", "declare", "abstract", "readonly", "namespace",
+	"module", "global", "keyof", "infer", "is", "asserts", "satisfies", "accessor", "override", "out", "unique",
+	"any", "unknown", "never", "object", "symbol", "bigint", "number", "string", "boolean", "constructor", "using")
 
 // firstCode returns n's first named child that isn't a comment, or nil.
 func firstCode(n *node, lang *gotreesitter.Language) *node {

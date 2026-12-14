@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/gotreesitter"
+	"golang.org/x/text/unicode/norm"
 )
 
 // Python module resolution: a name a file imports is looked up in the
@@ -372,3 +373,61 @@ func underPyModule(p, module string) bool {
 	m := "/" + strings.ReplaceAll(module, ".", "/")
 	return strings.Contains("/"+p, m+"/") || strings.HasSuffix("/"+p, m+".py")
 }
+
+// pySpelling returns the name the identifier n is to Python, NFKC
+// normalized (ﬁle is file), and whether that is a keyword; see respell.
+func pySpelling(n *node, lang *gotreesitter.Language, src []byte) (name string, keyword, ok bool) {
+	if n.Type(lang) != "identifier" {
+		return "", false, false
+	}
+	text := n.Text(src)
+	if isASCII(text) {
+		return "", false, false
+	}
+	name, ok = pyNFKC(text)
+	if !ok {
+		return "", false, false
+	}
+	return name, pyKeywords[name], true
+}
+
+// pyNFKC returns s NFKC normalized as Python does, which, unlike Go, puts
+// no U+034F in a run of over 30 combining marks (the stream-safe form).
+// Without the U+034F Go put in, Go's form is Python's when each such run
+// is, decomposed, of one combining class, which Python's reordering
+// leaves as it is; it reports false when one isn't, or s holds a U+034F
+// of its own. The run is checked before composition, which can take a
+// mark of it into the character before (a and ́ are á).
+func pyNFKC(s string) (string, bool) {
+	name := norm.NFKC.String(s)
+	if !strings.Contains(name, "\u034f") {
+		return name, true
+	}
+	if strings.Contains(s, "\u034f") {
+		return "", false
+	}
+	split, mixed := false, false
+	var class uint8
+	for _, r := range norm.NFKD.String(s) + "x" {
+		c := norm.NFC.PropertiesString(string(r)).CCC()
+		switch {
+		case r == '\u034f':
+			split = true
+		case c == 0:
+			if split && mixed {
+				return "", false
+			}
+			split, mixed, class = false, false, 0
+		case class == 0:
+			class = c
+		default:
+			mixed = mixed || c != class
+		}
+	}
+	return strings.ReplaceAll(name, "\u034f", ""), true
+}
+
+// pyKeywords are Python's keywords and soft keywords.
+var pyKeywords = set("False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+	"def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+	"nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield", "match", "case", "type", "_")

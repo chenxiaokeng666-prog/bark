@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -1305,33 +1306,157 @@ func (r ReviewDiff) searchSource(ctx context.Context) (string, error) {
 	return "", errors.New("no source for the new side of the diff")
 }
 
+// GrepEscapedWords returns, sorted, the files among those Grep would
+// search that hold a run of word characters, $, \\, { and } holding \\u that
+// keep accepts: the words a JavaScript file may write with escapes
+// (re\\u0066resh), and the escapes in its strings. It searches every file
+// as text: a NUL in a string doesn't make JavaScript binary.
+func (r ReviewDiff) GrepEscapedWords(ctx context.Context, keep func(word string) bool, globs ...string) ([]string, error) {
+	return r.grepMatches(ctx, "-a", wordBytes+`$\\{}]*\\u`+wordBytes+`$\\{}]*`, keep, globs)
+}
+
+// GrepNonASCIIWords returns, sorted, the text files among those Grep
+// would search that hold a run of word characters holding one outside
+// ASCII that keep accepts.
+func (r ReviewDiff) GrepNonASCIIWords(ctx context.Context, keep func(word string) bool, globs ...string) ([]string, error) {
+	return r.grepMatches(ctx, "-I", wordBytes+"]*[\x80-\xff]"+wordBytes+"]*", keep, globs)
+}
+
+// wordBytes opens a bracket expression of the bytes of ASCII word
+// characters and of any character outside ASCII, in the C locale.
+const wordBytes = "[0-9A-Za-z_\x80-\xff"
+
+// grepMatches returns, sorted, the files where keep accepts a match of
+// pattern, an extended regular expression over bytes; binary is -a or -I.
+// It holds one match at a time, however many there are.
+func (r ReviewDiff) grepMatches(ctx context.Context, binary, pattern string, keep func(string) bool, globs []string) ([]string, error) {
+	found := map[string]bool{}
+	err := r.grepEach(ctx, []string{"-o", binary, "-E", "-e", pattern}, globs, []string{"LC_ALL=C"}, nil,
+		func(path, word string) {
+			if !found[path] && keep(word) {
+				found[path] = true
+			}
+		})
+	if err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(found)), nil
+}
+
 // Grep returns the repository-relative paths of the files that contain word
 // as a whole word, at the version of the repository the diff's new side
 // belongs to, among the files matching the glob patterns (e.g. "*.go").
 func (r ReviewDiff) Grep(ctx context.Context, word string, globs ...string) ([]string, error) {
-	return r.grep(ctx, false, word, globs)
+	return r.grepFiles(ctx, []string{"-w", "-F"}, word, globs)
 }
 
 // GrepFold is Grep ignoring case.
 func (r ReviewDiff) GrepFold(ctx context.Context, word string, globs ...string) ([]string, error) {
-	return r.grep(ctx, true, word, globs)
+	return r.grepFiles(ctx, []string{"-w", "-F", "-i"}, word, globs)
 }
 
-func (r ReviewDiff) grep(ctx context.Context, fold bool, word string, globs []string) ([]string, error) {
+func (r ReviewDiff) grepFiles(ctx context.Context, flags []string, word string, globs []string) ([]string, error) {
+	out, src, err := r.grep(ctx, append(append([]string{"-l"}, flags...), "-e", word), globs, nil, nil)
+	if out == nil {
+		return nil, err
+	}
+	var paths []string
+	for path := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+		paths = append(paths, trimRevision(path, src))
+	}
+	return paths, nil
+}
+
+// trimRevision drops the revision git grep puts before a path it found in
+// src, a commit.
+func trimRevision(path, src string) string {
+	if src != "" && src != ":" {
+		return strings.TrimPrefix(path, src+":")
+	}
+	return path
+}
+
+// grep runs git grep with flags (see grepCmd) and returns its output, nil
+// for no match, and the source it searched (see searchSource).
+func (r ReviewDiff) grep(ctx context.Context, flags, globs, env []string, stdin io.Reader) ([]byte, string, error) {
+	cmd, src, err := r.grepCmd(ctx, flags, globs, env, stdin)
+	if err != nil {
+		return nil, "", err
+	}
+	out, err := cmd.Output()
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
+		return nil, src, nil // no matches
+	}
+	if err != nil {
+		return nil, src, fmt.Errorf("git grep %q: %w", flags, err)
+	}
+	if len(out) == 0 {
+		return nil, src, nil
+	}
+	return out, src, nil
+}
+
+// grepEach runs git grep -o with flags and calls each with the file and
+// text of every match, reading them as git writes them. Flags must hold
+// -a or -I: otherwise git notes a match in a binary file in a line of its
+// own, with no NUL, which would run into the next match's path.
+func (r ReviewDiff) grepEach(ctx context.Context, flags, globs, env []string, stdin io.Reader, each func(path, text string)) error {
+	cmd, src, err := r.grepCmd(ctx, flags, globs, env, stdin)
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("git grep %q: %w", flags, err)
+	}
+	// Each match is its path, which may hold a newline but no NUL, a NUL,
+	// and its text, which holds no newline, then a newline.
+	out := bufio.NewReader(stdout)
+	var readErr error
+	for {
+		path, err := out.ReadString(0)
+		if err != nil {
+			readErr = err
+			break
+		}
+		text, err := out.ReadString('\n')
+		if err != nil {
+			readErr = err
+			break
+		}
+		each(trimRevision(strings.TrimSuffix(path, "\x00"), src), strings.TrimSuffix(text, "\n"))
+	}
+	_, _ = io.Copy(io.Discard, out)
+	err = cmd.Wait()
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
+		return nil // no matches
+	}
+	if err != nil {
+		return fmt.Errorf("git grep %q: %w", flags, err)
+	}
+	if readErr != io.EOF {
+		return fmt.Errorf("git grep %q: reading its output: %w", flags, readErr)
+	}
+	return nil
+}
+
+// grepCmd returns git grep with flags, file names ended by NUL (so none
+// is quoted) and output the user's configuration can't change, and the
+// source it searches (see searchSource).
+func (r ReviewDiff) grepCmd(ctx context.Context, flags, globs, env []string, stdin io.Reader) (*exec.Cmd, string, error) {
 	src, err := r.searchSource(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	root, err := RepoRoot(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
-	args := []string{"grep", "-l", "-w", "-F", "--full-name"}
-	if fold {
-		args = append(args, "-i")
-	}
-	args = append(args, "-e", word)
+	args := append([]string{"grep", "-z", "--full-name", "--no-line-number", "--no-column", "--no-color"}, flags...)
 	switch src {
 	case "":
 		args = append(args, "--untracked")
@@ -1345,24 +1470,11 @@ func (r ReviewDiff) grep(ctx context.Context, fold bool, word string, globs []st
 
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = root
-	out, err := cmd.Output()
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
-		return nil, nil // no matches
+	cmd.Stdin = stdin
+	if env != nil {
+		cmd.Env = append(os.Environ(), env...)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("git grep %q: %w", word, err)
-	}
-
-	var paths []string
-	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
-		if src != "" && src != ":" {
-			line = strings.TrimPrefix(line, src+":")
-		}
-		if line != "" {
-			paths = append(paths, line)
-		}
-	}
-	return paths, nil
+	return cmd, src, nil
 }
 
 // IgnoredFiles returns a check for the repository-relative paths
@@ -1390,57 +1502,26 @@ func (r ReviewDiff) elsewhereError() error {
 // GrepWords is Grep for many words in one git process: it maps each word to
 // the files that contain it. Words found nowhere are left out.
 func (r ReviewDiff) GrepWords(ctx context.Context, words []string, globs ...string) (map[string][]string, error) {
-	src, err := r.searchSource(ctx)
-	if err != nil {
-		return nil, err
-	}
-	root, err := RepoRoot(ctx)
-	if err != nil {
-		return nil, err
-	}
 	if len(words) == 0 {
+		if _, err := r.searchSource(ctx); err != nil {
+			return nil, err
+		}
 		return map[string][]string{}, nil
 	}
 
-	// -o prints each match as path:word; patterns come from stdin.
-	args := []string{"grep", "-o", "-w", "-F", "--full-name", "-f", "-"}
-	switch src {
-	case "":
-		args = append(args, "--untracked")
-	case ":":
-		args = append(args, "--cached")
-	default:
-		args = append(args, src)
-	}
-	args = append(args, "--")
-	args = append(args, globs...)
-
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = root
-	cmd.Stdin = strings.NewReader(strings.Join(words, "\n") + "\n")
-	out, err := cmd.Output()
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
-		return map[string][]string{}, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("git grep: %w", err)
-	}
-
+	// -o prints each match after its path, -a even in a file git takes for
+	// binary, as Grep finds it; patterns come from stdin.
+	stdin := strings.NewReader(strings.Join(words, "\n") + "\n")
 	found := map[string][]string{}
 	seen := map[string]bool{}
-	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
-		if src != "" && src != ":" {
-			line = strings.TrimPrefix(line, src+":")
-		}
-		i := strings.LastIndexByte(line, ':')
-		if i <= 0 {
-			continue
-		}
-		path, word := line[:i], line[i+1:]
+	err := r.grepEach(ctx, []string{"-o", "-a", "-w", "-F", "-f", "-"}, globs, nil, stdin, func(path, word string) {
 		if key := word + "\x00" + path; !seen[key] {
 			seen[key] = true
 			found[word] = append(found[word], path)
 		}
+	})
+	if err != nil {
+		return nil, err
 	}
 	return found, nil
 }

@@ -537,6 +537,73 @@ func TestReviewDiff_Grep(t *testing.T) {
 		assert.Empty(t, grep(t, review(t, WorkingTreeDiff(false)), "marker"))
 	})
 
+	t.Run("file names outside ASCII", func(t *testing.T) {
+		dir := newDivergedRepo(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "caf\u00e9 x.txt"), []byte("marker\n"), 0o644))
+
+		assert.Equal(t, []string{"caf\u00e9 x.txt"}, grep(t, review(t, WorkingTreeDiff(false)), "marker"))
+	})
+
+	t.Run("words holding escapes", func(t *testing.T) {
+		dir := newDivergedRepo(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("re\\u0066resh(\"\\u{2014}\")\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "caf\u00e9.txt"), []byte("x = '\\u00e9'\n"), 0o644))
+
+		var seen []string
+		got, err := review(t, WorkingTreeDiff(false)).GrepEscapedWords(t.Context(), func(w string) bool {
+			seen = append(seen, w)
+			return w == `\u{2014}`
+		}, "*.txt")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"feature.txt"}, got)
+		assert.ElementsMatch(t, []string{`\u00e9`, `re\u0066resh`, `\u{2014}`}, seen)
+	})
+
+	// JavaScript may hold a NUL in a string, which makes it binary to git.
+	t.Run("escapes in a file holding a NUL", func(t *testing.T) {
+		dir := newDivergedRepo(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("x = '\x00'\nre\\u0066resh()\n"), 0o644))
+
+		got, err := review(t, WorkingTreeDiff(false)).GrepEscapedWords(t.Context(), func(string) bool { return true }, "*.txt")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"feature.txt"}, got)
+	})
+
+	t.Run("words holding characters outside ASCII", func(t *testing.T) {
+		dir := newDivergedRepo(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("def \uFB01nal(): # caf\u00e9\n\tpass\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "plain.txt"), []byte("def final():\r\n\tpass # \x1b[0m \x7f\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "binary.txt"), []byte("\x00 caf\u00e9\n"), 0o644))
+
+		var seen []string
+		got, err := review(t, WorkingTreeDiff(false)).GrepNonASCIIWords(t.Context(), func(w string) bool {
+			seen = append(seen, w)
+			return w == "caf\u00e9"
+		}, "*.txt")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"feature.txt"}, got)
+		assert.Equal(t, []string{"\uFB01nal", "caf\u00e9"}, seen)
+	})
+
+	t.Run("words at a commit", func(t *testing.T) {
+		dir := newDivergedRepo(t)
+		commitFile(t, dir, "feature.txt", "x = caf\u00e9\n")
+
+		got, err := review(t, CommitDiff("HEAD")).GrepNonASCIIWords(t.Context(), func(string) bool { return true }, "*.txt")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"feature.txt"}, got)
+	})
+
+	// A file name may hold a newline, which git writes as it is.
+	t.Run("words in a file named with a newline", func(t *testing.T) {
+		dir := newDivergedRepo(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "first\nsecond.txt"), []byte("x = caf\u00e9\n"), 0o644))
+
+		got, err := review(t, WorkingTreeDiff(false)).GrepNonASCIIWords(t.Context(), func(string) bool { return true }, "*.txt")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"first\nsecond.txt"}, got)
+	})
+
 	t.Run("staged", func(t *testing.T) {
 		dir := newDivergedRepo(t)
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("staged\n"), 0o644))
@@ -598,12 +665,13 @@ func TestReviewDiff_GrepWords(t *testing.T) {
 	dir := newDivergedRepo(t)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("alpha beta\n"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "a:b.txt"), []byte("beta alphas\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "caf\u00e9.txt"), []byte("gamma\n"), 0o644))
 	r, err := GetReviewDiff(t.Context(), WorkingTreeDiff(false))
 	require.NoError(t, err)
 
 	got, err := r.GrepWords(t.Context(), []string{"alpha", "beta", "gamma"}, "*.txt")
 	require.NoError(t, err)
-	assert.Equal(t, map[string][]string{"alpha": {"feature.txt"}, "beta": {"a:b.txt", "feature.txt"}}, got)
+	assert.Equal(t, map[string][]string{"alpha": {"feature.txt"}, "beta": {"a:b.txt", "feature.txt"}, "gamma": {"caf\u00e9.txt"}}, got)
 
 	got, err = r.GrepWords(t.Context(), nil, "*.txt")
 	require.NoError(t, err)
@@ -614,6 +682,27 @@ func TestReviewDiff_GrepWords(t *testing.T) {
 	got, err = commit.GrepWords(t.Context(), []string{"feature", "alpha"}, "*.txt")
 	require.NoError(t, err)
 	assert.Equal(t, map[string][]string{"feature": {"feature.txt"}}, got)
+
+	// A file git takes for binary is searched as Grep does, and its match
+	// is put under its own path, not run into the next one's.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("alpha\x00\n"), 0o644))
+	got, err = r.GrepWords(t.Context(), []string{"alpha"}, "*.txt")
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]string{"alpha": {"a.txt", "feature.txt"}}, got)
+	require.NoError(t, os.Remove(filepath.Join(dir, "a.txt")))
+
+	// Settings that add fields to git grep's output, or color it, don't
+	// change what it finds.
+	runGit(t, dir, "config", "grep.lineNumber", "true")
+	runGit(t, dir, "config", "grep.column", "true")
+	runGit(t, dir, "config", "color.grep", "always")
+	got, err = r.GrepWords(t.Context(), []string{"alpha", "beta", "gamma"}, "*.txt")
+	require.NoError(t, err)
+	assert.Equal(t, map[string][]string{"alpha": {"feature.txt"}, "beta": {"a:b.txt", "feature.txt"}, "gamma": {"caf\u00e9.txt"}}, got)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("x = caf\u00e9\n"), 0o644))
+	words, err := r.GrepNonASCIIWords(t.Context(), func(w string) bool { return w == "caf\u00e9" }, "*.txt")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"feature.txt"}, words)
 }
 
 // PathsDiff gives the files the ignore rules leave out of Diff, such as
