@@ -1,6 +1,7 @@
 package enclosing
 
 import (
+	"go/build/constraint"
 	"path"
 	"regexp"
 	"slices"
@@ -102,6 +103,9 @@ type binding struct {
 	pyDotted bool
 	// pyDel reports a Python del, which unbinds the name: no other value.
 	pyDel bool
+	// goNew reports a Go value new(T) gives, whose types are T's if new
+	// is the builtin, and T a type.
+	goNew bool
 }
 
 // funcScopes are the nodes whose parameters and function-scoped variables
@@ -354,11 +358,14 @@ func readGoBindings(f *parsedFile, n *node, t string, lang *gotreesitter.Languag
 		if name.Type(lang) != "identifier" {
 			continue
 		}
-		types, result := declared, 0
+
+		types, result, isNew := declared, 0, false
 		if !typed {
 			switch {
 			case len(values) == len(names):
-				types = valueTypes(values[i], lang, src)
+				if types, isNew = goNewTypes(values[i], lang, src); !isNew {
+					types = valueTypes(values[i], lang, src)
+				}
 			case len(values) == 1 && values[0].Type(lang) == "type_assertion_expression":
 				if i == 0 { // t, ok := x.(T)
 					types = valueTypes(values[0], lang, src)
@@ -374,12 +381,12 @@ func readGoBindings(f *parsedFile, n *node, t string, lang *gotreesitter.Languag
 				f.goVars = map[string][]binding{}
 			}
 
-			f.goVars[name.Text(src)] = append(f.goVars[name.Text(src)], binding{name: name.Text(src), types: types, result: result, at: startPos(n)})
+			f.goVars[name.Text(src)] = append(f.goVars[name.Text(src)], binding{name: name.Text(src), types: types, result: result, at: startPos(n), goNew: isNew})
 			continue
 		}
 
 		if b := f.declare(n, name.Text(src), types, true, false, lang); b != nil {
-			b.result = result
+			b.result, b.goNew = result, isNew
 		}
 	}
 }
@@ -775,6 +782,28 @@ func valueTypes(v *node, lang *gotreesitter.Language, src []byte) []call {
 	return nil
 }
 
+// goNewTypes returns the types of the value of v, a Go expression, when it
+// is new(T): T's, a *T having T's methods. None, unknown, for new(*T) or an
+// expression. It reports whether v is a call of new; bindingTypes tells
+// whether that is the builtin.
+func goNewTypes(v *node, lang *gotreesitter.Language, src []byte) ([]call, bool) {
+	if v.Type(lang) != "call_expression" {
+		return nil, false
+	}
+
+	fn := v.ChildByFieldName("function", lang)
+	if fn == nil || fn.Type(lang) != "identifier" || fn.Text(src) != "new" {
+		return nil, false
+	}
+
+	args := namedChildren(v.ChildByFieldName("arguments", lang))
+	if len(args) != 1 || args[0].Type(lang) == "pointer_type" {
+		return nil, true
+	}
+
+	return classesOf(famGo, args[0], lang, src), true
+}
+
 // namedChildren returns n's named children, comments left out: they would
 // take a variable's, result's or parameter's place.
 func namedChildren(n *node) []*node {
@@ -1072,11 +1101,13 @@ func (r *related) receiverOf(f *parsedFile, line, col int, q string) receiver {
 			return receiver{}
 		}
 
-		for _, d := range ds {
+		ch := r.withSupers(ds, f.path)
+		// Of the first level: an alias's target is the type too.
+		for _, d := range ch.levels[0] {
 			rc.open = rc.open || d.open
 		}
 
-		rc.chains = append(rc.chains, r.withSupers(ds))
+		rc.chains = append(rc.chains, ch)
 	}
 	return rc
 }
@@ -1087,15 +1118,45 @@ const maxSuperDepth = 6
 
 // withSupers returns the chain of the types ds declare (one type, unless
 // its name has more than one declaration): their repository supertypes by
-// depth, as declared (TeamStore, not the alias an import gives it).
-func (r *related) withSupers(ds []decl) chain {
+// depth, as declared (TeamStore, not the alias an import gives it). from is
+// the file of the call they type, if any: its aliases count even if Go
+// leaves it out (see goAliasesOf).
+func (r *related) withSupers(ds []decl, from string) chain {
 	ch := chain{openAt: -1, noHiding: len(ds) > 1}
 	key := func(d decl) string { return d.path + ":" + strconv.Itoa(d.start) }
 	visited := map[string]bool{} // by declaration: two may share a name
 	for _, d := range ds {
 		visited[key(d)] = true
 	}
+
 	for depth := 0; len(ds) > 0; depth++ {
+		// A Go alias and its target are one type: the target's methods,
+		// and the aliases', are at the depth of either.
+		added := ds
+		for i := 0; len(added) > 0 && i < maxSuperDepth; i++ {
+			aliases, ok := r.goAliasesOf(added, from)
+			targets, found := r.goAliasTargets(added)
+			ch.partial = ch.partial || !ok || !found
+			added = append(aliases, targets...)
+
+			added = slices.DeleteFunc(added, func(a decl) bool { return visited[key(a)] })
+			for _, a := range added {
+				visited[key(a)] = true
+			}
+
+			ds = append(slices.Clip(ds), added...)
+		}
+		if len(added) > 0 && ch.openAt < 0 {
+			// The budget spent: aliases left to follow mean a method
+			// none of the level declares may be any type's.
+			aliases, ok := r.goAliasesOf(added, from)
+			targets, found := r.goAliasTargets(added)
+			left := slices.ContainsFunc(append(aliases, targets...), func(a decl) bool { return !visited[key(a)] })
+			if left || !ok || !found {
+				ch.openAt = depth
+			}
+		}
+
 		ch.levels = append(ch.levels, ds)
 		if depth == maxSuperDepth {
 			ch.partial = true
@@ -1111,8 +1172,33 @@ func (r *related) withSupers(ds []decl) chain {
 				}
 				continue // an interface's own supertypes add nothing
 			}
-			from := r.files[d.path]
-			for _, s := range d.supers {
+			if d.goAlias {
+				continue // its target is at its depth: goAliasTargets
+			}
+			from, supers := r.files[d.path], d.supers
+			if d.goDefined {
+				// type Report Base: Base's fields' methods, not Base's own.
+				u, open, ok := r.goUnderlying(d)
+				switch {
+				case !ok:
+					// An underlying type not told (past the budget, not
+					// found) may be an interface: any type's methods, at
+					// this depth.
+					ch.partial = true
+					if ch.openAt < 0 {
+						ch.openAt = depth
+					}
+					continue
+				case open:
+					if ch.openAt < 0 {
+						ch.openAt = depth
+					}
+					continue
+				}
+				ch.partial = ch.partial || u.incomplete
+				from, supers = r.files[u.path], u.supers
+			}
+			for _, s := range supers {
 				t := ref{s, from}
 				if from == nil {
 					ch.partial = true
@@ -1135,6 +1221,122 @@ func (r *related) withSupers(ds []decl) chain {
 		ds = next
 	}
 	return ch
+}
+
+// goUnderlying returns the struct the Go type d, defined from another
+// (type Report Base), has the fields of, through defined types and
+// aliases: Base's declaration. It reports whether the type may be an
+// interface instead, whose values have any type's methods (an interface,
+// a generic type, a predeclared or outside one), and false when it can't
+// be told.
+func (r *related) goUnderlying(d decl) (decl, bool, bool) {
+	for range maxSuperDepth {
+		f := r.files[d.path]
+		if f == nil || len(d.supers) != 1 {
+			return decl{}, false, false
+		}
+		t := ref{d.supers[0], f}
+		var ds []decl
+		switch {
+		case t.c.qualifier == "" && goPredeclared[t.c.name]:
+			// The package's own int, which the lookup leaves out, or the
+			// predeclared one.
+			own, ok := r.goPackageTypes(f, t.c.name)
+			switch {
+			case !ok:
+				return decl{}, false, false
+			case len(own) > 0:
+				ds = own
+			case goInterfaces[t.c.name]:
+				return decl{}, true, true // type MyErr error
+			default:
+				return decl{}, false, true // type Level int: no fields
+			}
+		case r.outside(t):
+			// An outside package's type: an interface, maybe.
+			return decl{}, true, true
+		default:
+			ds = r.typeDecls(t)
+		}
+		if len(ds) != 1 {
+			return decl{}, false, false
+		}
+		switch d = ds[0]; {
+		case d.open:
+			return decl{}, true, true
+		case !d.goDefined && !d.goAlias:
+			return d, false, true
+		}
+	}
+	return decl{}, false, false
+}
+
+// goAliasTargets returns the repository types the Go aliases among ts
+// are of. It reports false when one couldn't be found.
+func (r *related) goAliasTargets(ts []decl) ([]decl, bool) {
+	var out []decl
+	ok := true
+	for _, a := range ts {
+		f := r.files[a.path]
+		if !a.goAlias || f == nil {
+			continue
+		}
+		if len(a.supers) != 1 {
+			ok = false // read by supers as incomplete
+			continue
+		}
+		t := ref{a.supers[0], f}
+		if r.outside(t) {
+			continue
+		}
+		ds := r.typeDecls(t)
+		ok = ok && len(ds) > 0
+		out = append(out, ds...)
+	}
+	return out, ok
+}
+
+// goAliasesOf returns the aliases of the Go types ts that their packages
+// declare (type Alias = Store): only those may declare methods, which are
+// the target's. It reports false when they can't be told: a search cut, or
+// a file that can't be read. Files Go leaves out (_draft.go) are skipped,
+// except from, the file of the call: reviewed, it's read as if built.
+func (r *related) goAliasesOf(ts []decl, from string) ([]decl, bool) {
+	var out []decl
+	ok := true
+	for _, t := range ts {
+		tf := r.files[t.path]
+		if tf == nil || tf.spec.family != famGo || !t.topLevel {
+			continue
+		}
+
+		dir := path.Dir(t.path)
+		paths := r.grepDir(t.name, dir, tf.spec.globs)
+
+		if !slices.Contains(paths, t.path) {
+			ok = false // t's file holds the name: the search was cut, or failed
+			continue
+		}
+
+		for _, p := range paths {
+			if p != from && goIgnoredFile(p) {
+				continue
+			}
+			f := r.file(p, false)
+			if f == nil {
+				ok = false
+				continue
+			}
+
+			for _, d := range f.decls {
+				if d.goAlias && d.topLevel && d.pkg == t.pkg && len(d.supers) == 1 && d.supers[0].qualifier == "" && d.supers[0].name == t.name {
+					out = append(out, d)
+				}
+			}
+		}
+	}
+
+	return out, ok
 }
 
 // decls returns the type declarations of a chain, every level's.
@@ -1251,11 +1453,25 @@ func (r *related) goPackageVar(f *parsedFile, name string) (binding, *parsedFile
 // f imports, and the only one of its name; a method's result isn't
 // followed.
 func (r *related) bindingTypes(b binding, f *parsedFile) []ref {
+	if b.goNew && !r.goBuiltinNew(f, b.at) {
+		return nil
+	}
+
 	var out []ref
 	for _, c := range b.types {
+		if b.goNew && c.qualifier == "" && f.shadows(c.name, b.at.line, b.at.col) {
+			return nil // new(store) with a local store: Go 1.26's new(expr)
+		}
+		if b.goNew && c.qualifier != "" && (f.shadows(c.qualifier, b.at.line, b.at.col) || !r.isModule(f, c.qualifier) || r.outside(ref{c, f})) {
+			// new(opts.Store): a field's value, not a package's type;
+			// new(ext.Default) may be a value too, of any type.
+			return nil
+		}
+
 		if f.spec.family == famGo && c.line == 0 {
 			c.line = b.at.line // which function-local type it may be
 		}
+
 		if c.kind != refCall {
 			if b.fromValue && c.qualifier == "" && f.shadows(c.name, b.at.line, b.at.col) {
 				return nil // new Store() with a parameter Store: not the class
@@ -1263,12 +1479,15 @@ func (r *related) bindingTypes(b binding, f *parsedFile) []ref {
 			out = append(out, ref{c, f})
 			continue
 		}
+
 		if c.qualifier != "" && (f.shadows(c.qualifier, b.at.line, b.at.col) || !r.isModule(f, c.qualifier)) {
 			return nil // a method: store.child(), a value named like a package
 		}
+
 		if c.qualifier == "" && f.shadows(c.name, b.at.line, b.at.col) {
 			return nil // a parameter or local named like the function
 		}
+
 		if r.outside(ref{c, f}) {
 			if !f.genericResult(c) {
 				// A type from outside the repository too, as far as
@@ -1278,6 +1497,7 @@ func (r *related) bindingTypes(b binding, f *parsedFile) []ref {
 			}
 			return nil // slices.Clone(items) is an items
 		}
+
 		var fns, classes []decl
 		for _, d := range r.find(call{qualifier: c.qualifier, name: c.name}, f) {
 			switch {
@@ -1305,6 +1525,254 @@ func (r *related) bindingTypes(b binding, f *parsedFile) []ref {
 	}
 	return out
 }
+
+// goBuiltinNew reports whether new, used at at in the Go file f, is the
+// builtin: no parameter or local there, nor any file of f's package,
+// declares the name.
+func (r *related) goBuiltinNew(f *parsedFile, at pos) bool {
+	if f.shadows("new", at.line, at.col) {
+		return false
+	}
+	dir := path.Dir(f.path)
+	paths := r.grepDir("new", dir, f.spec.globs)
+	if !slices.Contains(paths, f.path) {
+		return false // f holds the word: the search was cut, or failed
+	}
+	for _, p := range paths {
+		if p != f.path && goIgnoredFile(p) {
+			continue // f is still read, ignored or not
+		}
+		pf := r.file(p, false)
+		if pf == nil {
+			return false
+		}
+		if pf.pkg != f.pkg {
+			continue // an external test package beside f's
+		}
+		if len(pf.goVars["new"]) > 0 || slices.ContainsFunc(pf.decls, func(d decl) bool { return d.topLevel && d.owner == "" && d.name == "new" }) {
+			return false
+		}
+	}
+	return true
+}
+
+// goPackageTypes returns the top-level types named name that the files of
+// f's Go package declare (type int struct{}), hiding a predeclared type of
+// that name. It reports false when they can't be told.
+func (r *related) goPackageTypes(f *parsedFile, name string) ([]decl, bool) {
+	isName := func(d decl) bool { return d.isType && d.topLevel && d.name == name }
+	if i := slices.IndexFunc(f.decls, isName); i >= 0 {
+		// Built whenever f is: another file's, in a build with f, would
+		// declare the name twice.
+		return []decl{f.decls[i]}, true
+	}
+	dir := path.Dir(f.path)
+	paths := r.grepDir(name, dir, f.spec.globs)
+	if !slices.Contains(paths, f.path) {
+		return nil, false // f holds the word: the search was cut, or failed
+	}
+	var out []decl
+	maybe := false
+	for _, p := range paths {
+		if goIgnoredFile(p) {
+			continue
+		}
+		pf := r.file(p, false)
+		if pf == nil {
+			return nil, false
+		}
+		if pf.pkg != f.pkg {
+			continue // an external test package beside f's
+		}
+		for _, d := range pf.decls {
+			if !isName(d) {
+				continue
+			}
+			if goMaybeApart(pf, f) {
+				// Another build's, maybe: there the name may be the
+				// predeclared type, unless a file built whenever f is
+				// declares it.
+				maybe = true
+				continue
+			}
+			out = append(out, d)
+		}
+	}
+	if len(out) == 0 && maybe {
+		return nil, false
+	}
+	return out, true
+}
+
+// goMaybeApart reports whether a build may hold the Go file f without the
+// file pf of its package: pf has a build line, or its name's suffix wants a
+// system or architecture f's doesn't, or it's built only with cgo or only
+// in tests, and f isn't. f's same build expression takes pf along. A suffix
+// is a build tag, which -tags can set: an
+// android build takes _linux files, but -tags=android on freebsd takes
+// _android files and not _linux ones, so only the same suffix goes along.
+func goMaybeApart(pf, f *parsedFile) bool {
+	pos, parch := goFileTarget(pf.path)
+	fos, farch := goFileTarget(f.path)
+	pexpr, pdir := goBuildExpr(pf)
+	fexpr, _ := goBuildExpr(f)
+	return pdir && (pexpr == "" || pexpr != fexpr) ||
+		pos != "" && pos != fos ||
+		parch != "" && parch != farch ||
+		goCgo(pf) && !goCgo(f) ||
+		goTestFile(pf.path) && !goTestFile(f.path)
+}
+
+// goCgo reports whether the Go file f is built only with cgo: it imports
+// "C".
+func goCgo(f *parsedFile) bool {
+	return slices.Contains(f.plainImports, "C")
+}
+
+// goIgnoredFile reports whether the go tool leaves out the Go file at p,
+// whatever the build: its name starts with _ or . (_old.go).
+func goIgnoredFile(p string) bool {
+	return strings.HasPrefix(path.Base(p), "_") || strings.HasPrefix(path.Base(p), ".")
+}
+
+// goTestFile reports whether the Go file at p is built only in tests.
+func goTestFile(p string) bool {
+	return strings.HasSuffix(path.Base(p), "_test.go")
+}
+
+// goFileTarget returns the system and architecture the name of the Go file
+// at p builds it only for, as go/build reads them: windows and amd64 for
+// store_windows_amd64.go, windows for store_windows.go, amd64 for
+// store_amd64.go, and none for windows.go.
+func goFileTarget(p string) (goos, goarch string) {
+	name, _, _ := strings.Cut(path.Base(p), ".")
+	_, after, ok := strings.Cut(name, "_")
+	if !ok {
+		return "", ""
+	}
+	parts := strings.Split(after, "_")
+	if n := len(parts); n > 0 && parts[n-1] == "test" {
+		parts = parts[:n-1]
+	}
+	n := len(parts)
+	switch {
+	case n >= 2 && goKnownOS[parts[n-2]] && goKnownArch[parts[n-1]]:
+		return parts[n-2], parts[n-1]
+	case n >= 1 && goKnownOS[parts[n-1]]:
+		return parts[n-1], ""
+	case n >= 1 && goKnownArch[parts[n-1]]:
+		return "", parts[n-1]
+	}
+	return "", ""
+}
+
+// goBuildDirective reports whether the Go file f has a build line that Go
+// applies before its package clause.
+func goBuildDirective(f *parsedFile) bool {
+	_, ok := goBuildExpr(f)
+	return ok
+}
+
+// goBuildExpr returns the build expression that the Go file f's build
+// lines apply, as constraint prints it, and whether it has any: its
+// //go:build line's, or else what its // +build lines require together. It
+// returns "" for lines that don't parse, or more than one //go:build line,
+// which Go rejects.
+func goBuildExpr(f *parsedFile) (string, bool) {
+	lines := goPlusBuildLines(f.lines)
+	switch gb := goBuildLines(f.lines); {
+	case len(gb) > 1:
+		return "", true
+	case len(gb) == 1:
+		lines = gb
+	}
+	var x constraint.Expr
+	for _, l := range lines {
+		y, err := constraint.Parse(l)
+		if err != nil {
+			return "", true
+		}
+		if x == nil {
+			x = y
+		} else {
+			x = &constraint.AndExpr{X: x, Y: y}
+		}
+	}
+	if x == nil {
+		return "", false
+	}
+	return x.String(), true
+}
+
+// goBuildLines returns the //go:build lines that the lines of a Go file
+// hold before the package clause, outside block comments: Go allows one.
+func goBuildLines(lines []string) []string {
+	var out []string
+	inBlock := false
+	for i, l := range lines {
+		if i == 0 {
+			l = strings.TrimPrefix(l, "\ufeff") // a byte order mark
+		}
+		// A directive after a block comment on its line isn't one.
+		commented := inBlock
+		for {
+			if inBlock {
+				_, after, ok := strings.Cut(l, "*/")
+				if !ok {
+					l = ""
+					break
+				}
+				l, inBlock = after, false
+			}
+			l = strings.TrimSpace(l)
+			if !strings.HasPrefix(l, "/*") {
+				break
+			}
+			l, inBlock, commented = l[2:], true, true
+		}
+		switch {
+		case !commented && constraint.IsGoBuild(l):
+			out = append(out, l)
+		case l != "" && !strings.HasPrefix(l, "//"):
+			return out // the package clause, or code past it
+		}
+	}
+	return out
+}
+
+// goPlusBuildLines returns the // +build lines of a Go file that Go
+// applies: in the file's leading line comments, with a blank line after them
+// before anything else. Go doesn't apply one a block comment precedes or
+// follows without a blank line, or one the package clause follows directly.
+func goPlusBuildLines(lines []string) []string {
+	var out, pending []string
+	for i, l := range lines {
+		if i == 0 {
+			l = strings.TrimPrefix(l, "\ufeff") // a byte order mark
+		}
+		switch l = strings.TrimSpace(l); {
+		case l == "":
+			out, pending = append(out, pending...), nil
+		case strings.HasPrefix(l, "//"):
+			if constraint.IsPlusBuild(l) {
+				pending = append(pending, l)
+			}
+		default:
+			return out
+		}
+	}
+	return out
+}
+
+// goKnownOS and goKnownArch are the systems and architectures a Go file
+// name's suffix constrains it to, as go/build reads them.
+var (
+	goKnownOS = set("aix", "android", "darwin", "dragonfly", "freebsd", "hurd", "illumos", "ios", "js", "linux", "nacl",
+		"netbsd", "openbsd", "plan9", "solaris", "wasip1", "windows", "zos")
+	goKnownArch = set("386", "amd64", "amd64p32", "arm", "armbe", "arm64", "arm64be", "loong64", "mips", "mipsle", "mips64",
+		"mips64le", "mips64p32", "mips64p32le", "ppc", "ppc64", "ppc64le", "riscv", "riscv64", "s390", "s390x", "sparc",
+		"sparc64", "wasm")
+)
 
 // isModule reports whether q is a package, namespace or module f imports:
 // a Go import, a TypeScript import (a namespace, or an object a module
@@ -1404,7 +1872,13 @@ func (r *related) goTestDecls(c call, from *parsedFile) []decl {
 	}
 
 	dir := path.Dir(from.path)
-	ds := r.declsNamed(c, from, func(p string) bool { return isTestFile(p) && path.Dir(p) == dir })
+	keep := func(p string) bool { return isTestFile(p) && path.Dir(p) == dir }
+	var ds []decl
+	if isName(c.name) {
+		ds = r.declsNamed(c, from, keep)
+	} else {
+		ds = r.declsIn(c, r.grepDir(c.name, dir, from.spec.globs), keep) // T: in too many files
+	}
 
 	return slices.DeleteFunc(ds, func(d decl) bool {
 		return r.files[d.path].pkg != from.pkg // an external test package
@@ -1766,7 +2240,7 @@ func (r *related) subtypeOf(m, o decl) bool {
 // any of these implement (TypeScript) with theirs, through any number of
 // implements.
 func (r *related) supertypes(ts []decl) []decl {
-	out := r.withSupers(ts).decls()
+	out := r.withSupers(ts, "").decls()
 	key := func(d decl) string { return d.path + ":" + strconv.Itoa(d.start) }
 	seen := map[string]bool{}
 
@@ -1789,7 +2263,7 @@ func (r *related) supertypes(ts []decl) []decl {
 			}
 		}
 
-		for _, u := range r.withSupers(impl).decls() {
+		for _, u := range r.withSupers(impl, "").decls() {
 			if !seen[key(u)] {
 				seen[key(u)] = true
 				out = append(out, u)
@@ -1804,15 +2278,16 @@ func (r *related) supertypes(ts []decl) []decl {
 const maxSupertypes = 64
 
 // declares reports whether the type t declares the method m: m's owner is
-// t's name, and m is in t's body, or for Go in t's package (directory). A
-// type of the name elsewhere (odds.Quota, football.Quota) is another.
+// t's name, and m is in t's body, or for Go in t's package (directory and
+// package name: app_test's T isn't app's). A type of the name elsewhere
+// (odds.Quota, football.Quota) is another.
 func (t decl) declares(m decl) bool {
 	if m.owner != t.name {
 		return false
 	}
 
 	if strings.HasSuffix(t.path, ".go") {
-		return path.Dir(m.path) == path.Dir(t.path)
+		return path.Dir(m.path) == path.Dir(t.path) && m.pkg == t.pkg
 	}
 
 	return m.path == t.path && t.start <= m.start && m.start <= t.end
@@ -1823,20 +2298,24 @@ func (d decl) same(o decl) bool { return o.path == d.path && o.start == d.start 
 
 // isOpen reports whether the type declaration n is open (decl.open): an
 // interface, or a TypeScript type alias, whose methods are other types'. A
-// Go alias of a repository type, or a type defined from one, isn't
-// followed: it is open too.
+// Go type defined from a generic one isn't followed: it is open too. A Go
+// alias, or a type defined from a named one, is followed to its target
+// (see supers, goUnderlying), and is open here only when that is an
+// interface literal or a predeclared one.
 func isOpen(fam string, n *node, t string, lang *gotreesitter.Language, src []byte) bool {
 	switch fam {
 	case famGo:
-		ty := n.ChildByFieldName("type", lang)
+		ty := goUnparen(n.ChildByFieldName("type", lang), lang)
 		if ty == nil {
 			return false
 		}
 		switch ty.Type(lang) {
-		case "interface_type", "qualified_type", "generic_type":
+		case "interface_type":
 			return true
-		case "type_identifier": // type Cache Store, not type Celsius float64
-			return !goPredeclared[ty.Text(src)]
+		case "generic_type": // type Boxes Box[Tag]: its fields may embed type arguments
+			return t == "type_spec"
+		case "type_identifier": // type MyErr error; type Cache Store is followed (goUnderlying)
+			return goInterfaces[ty.Text(src)]
 		}
 	case famJS:
 		return t == "interface_declaration" || t == "type_alias_declaration"
@@ -1850,16 +2329,75 @@ func isOpen(fam string, n *node, t string, lang *gotreesitter.Language, src []by
 	return false
 }
 
+// goNamedAlias reports whether the Go type declaration n, of node type t,
+// is an alias of a type (type Alias = Store), not of a struct literal
+// (type Alias = struct{ Store }), which is read as a struct.
+func goNamedAlias(n *node, t string, lang *gotreesitter.Language) bool {
+	if t != "type_alias" {
+		return false
+	}
+	ty := goUnparen(n.ChildByFieldName("type", lang), lang)
+	return ty == nil || ty.Type(lang) != "struct_type"
+}
+
+// goDefinedType reports whether the Go type declaration n, of node type t,
+// defines a type from a named one (type Report Base, type Buf
+// bytes.Buffer, type Level int): its methods are its own, and those its
+// underlying struct's fields promote (see goUnderlying). A predeclared
+// name may be the package's own type (type int struct{ Store }), which
+// only the package's other files tell.
+func goDefinedType(n *node, t string, lang *gotreesitter.Language) bool {
+	if t != "type_spec" {
+		return false
+	}
+	ty := goUnparen(n.ChildByFieldName("type", lang), lang)
+	if ty == nil {
+		return false
+	}
+	return ty.Type(lang) == "qualified_type" || ty.Type(lang) == "type_identifier"
+}
+
+// goUnparen returns the Go type ty without the parentheses around it:
+// (struct{ Store }) is a struct, and so is (/* docs */ struct{ Store }).
+func goUnparen(ty *node, lang *gotreesitter.Language) *node {
+	for ty != nil && ty.Type(lang) == "parenthesized_type" {
+		var inner *node
+		for i := 0; i < ty.NamedChildCount(); i++ {
+			c := ty.NamedChild(i)
+			if c.Type(lang) == "comment" {
+				continue
+			}
+			if inner != nil {
+				return ty
+			}
+			inner = c
+		}
+		if inner == nil {
+			return ty
+		}
+		ty = inner
+	}
+	return ty
+}
+
 // supers returns the supertypes of the type declaration n whose methods
-// its values have: the types a Go struct embeds, the class a TypeScript
-// class extends, a Python class's bases. It reports whether one couldn't
-// be read: a mixin's call, Mixin(Base).
+// its values have: the types a Go struct embeds, a Go alias's target, the
+// class a TypeScript class extends, a Python class's bases. It reports
+// whether one couldn't be read: a mixin's call, Mixin(Base).
 func supers(fam string, n *node, t string, lang *gotreesitter.Language, src []byte) ([]call, bool) {
 	var out []call
 	incomplete := false
 	switch fam {
 	case famGo:
-		ty := n.ChildByFieldName("type", lang)
+		ty := goUnparen(n.ChildByFieldName("type", lang), lang)
+		if goNamedAlias(n, t, lang) || goDefinedType(n, t, lang) {
+			// type Alias = Store: Store's methods, *Store's for = *Store.
+			// type Report Base: what Base's fields promote (goUnderlying).
+			if types := classesOf(fam, ty, lang, src); len(types) == 1 {
+				return types, false
+			}
+			return nil, true
+		}
 		if ty == nil || ty.Type(lang) != "struct_type" {
 			return nil, false
 		}
