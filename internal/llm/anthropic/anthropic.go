@@ -1,9 +1,18 @@
 package anthropic
 
 import (
+	"bufio"
+	"compress/flate"
+	"compress/gzip"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go"
@@ -11,13 +20,117 @@ import (
 	"github.com/ionut-t/bark/v2/internal/llm"
 )
 
-const maxTokens = 16000
+// maxTokens caps a call's output, thinking included: on a large prompt
+// thinking alone can use 16k and leave nothing for the answer. The SDK
+// sends no cap over about 21k without streaming, so Generate streams too.
+// A model whose own limit is lower gets its limit (see outputCap).
+const maxTokens = 64_000
+
+// fallbackMaxTokens is the cap when the model's limit can't be looked up:
+// the one every call had before, which the models Bark knows of accept.
+const fallbackMaxTokens = 16_000
+
+// errEndedEarly is returned when a stream ends without its message_stop
+// event, as when the connection closes cleanly mid-answer: what arrived
+// isn't the whole answer.
+var errEndedEarly = errors.New("the anthropic stream ended before the answer did")
+
+// errDisconnected wraps a stream's read failure when the connection broke
+// before the answer ended (see generateOnce).
+var errDisconnected = errors.New("the connection broke before the answer ended")
 
 type Anthropic struct {
 	model string
 	// effort is low, medium or high; "" leaves thinking to the model.
 	effort string
 	client anthropic.Client
+
+	// retryWait is the wait before Generate's first retry; 0 is
+	// defaultRetryWait.
+	retryWait time.Duration
+
+	// capMu guards outputLimit, the model's output limit once looked up.
+	capMu       sync.Mutex
+	outputLimit int64
+}
+
+// outputCap is the max_tokens to send: maxTokens, or the model's own limit
+// when that is lower, looked up from the Models API once. When the lookup
+// fails, as through a gateway that doesn't serve it, a model known to take
+// maxTokens gets it and any other fallbackMaxTokens; the lookup is tried
+// again on the next call, though a limit another call cached meanwhile
+// wins over the guess. The lock covers only the cached limit: a call
+// waits on no other call's lookup, and the lookup has its own deadline.
+func (a *Anthropic) outputCap(ctx context.Context) int64 {
+	a.capMu.Lock()
+	limit := a.outputLimit
+	a.capMu.Unlock()
+	if limit == 0 {
+		lookupCtx, cancel := context.WithTimeout(ctx, modelLookupTimeout)
+		info, err := a.client.Models.Get(lookupCtx, a.model, anthropic.ModelGetParams{})
+		cancel()
+		if err != nil || info.MaxTokens <= 0 {
+			// Another call may have cached the limit meanwhile.
+			a.capMu.Lock()
+			limit = a.outputLimit
+			a.capMu.Unlock()
+			if limit > 0 {
+				return min(maxTokens, limit)
+			}
+			if takesMaxTokens(a.model) {
+				return maxTokens
+			}
+			return fallbackMaxTokens
+		}
+		limit = info.MaxTokens
+		a.capMu.Lock()
+		a.outputLimit = limit
+		a.capMu.Unlock()
+	}
+	return min(maxTokens, limit)
+}
+
+// modelLookupTimeout bounds outputCap's lookup, so a stalled one doesn't
+// use up the call's own time.
+const modelLookupTimeout = 10 * time.Second
+
+// claudeVersion reads the family and version of a "claude-<family>-N" or
+// "claude-<family>-N-M" model name, with or without a date after it; any
+// other name is unknown.
+var claudeVersion = regexp.MustCompile(`^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$`)
+
+// firstWithMaxTokens is, per family, the first version known to take
+// maxTokens of output (Opus 4.1 takes 32k).
+var firstWithMaxTokens = map[string][2]int{
+	"opus":   {4, 5},
+	"sonnet": {4, 5},
+	"haiku":  {4, 5},
+	"fable":  {5, 0},
+	"mythos": {5, 0},
+}
+
+// takesMaxTokens reports whether model is known to take maxTokens of
+// output.
+func takesMaxTokens(model string) bool {
+	m := claudeVersion.FindStringSubmatch(model)
+	if m == nil {
+		return false
+	}
+	first, ok := firstWithMaxTokens[m[1]]
+	if !ok {
+		return false
+	}
+	major, err := strconv.Atoi(m[2])
+	if err != nil {
+		return false
+	}
+	minor := 0
+	if m[3] != "" {
+		if minor, err = strconv.Atoi(m[3]); err != nil {
+			return false
+		}
+	}
+	return major > first[0] || major == first[0] && minor >= first[1]
 }
 
 func applySystem(params *anthropic.MessageNewParams, system string) {
@@ -31,8 +144,7 @@ func applySystem(params *anthropic.MessageNewParams, system string) {
 // leave them answering without it.
 func (a *Anthropic) params(system, prompt string) anthropic.MessageNewParams {
 	params := anthropic.MessageNewParams{
-		Model:     anthropic.Model(a.model),
-		MaxTokens: maxTokens,
+		Model: anthropic.Model(a.model),
 		Messages: []anthropic.MessageParam{
 			anthropic.NewUserMessage(anthropic.NewTextBlock(prompt)),
 		},
@@ -68,8 +180,9 @@ func (a *Anthropic) Stream(ctx context.Context, system, prompt string) (<-chan l
 		}
 
 		params := a.params(system, prompt)
+		params.MaxTokens = a.outputCap(ctx)
 
-		stream := a.client.Messages.NewStreaming(ctx, params)
+		stream := a.client.Messages.NewStreaming(ctx, params, contextWindowBeta)
 
 		// Runs before close(errChan). The send must not block: errChan may
 		// already hold an earlier error that nobody reads, so the first wins.
@@ -84,7 +197,7 @@ func (a *Anthropic) Stream(ctx context.Context, system, prompt string) (<-chan l
 
 		var usage *llm.Usage
 		var counts usageCounts
-		var truncated bool
+		var truncated, stopped bool
 		for stream.Next() {
 			select {
 			case <-ctx.Done():
@@ -95,6 +208,8 @@ func (a *Anthropic) Stream(ctx context.Context, system, prompt string) (<-chan l
 
 			event := stream.Current()
 			switch ev := event.AsAny().(type) {
+			case anthropic.MessageStopEvent:
+				stopped = true
 			case anthropic.MessageStartEvent:
 				u := ev.Message.Usage
 				counts.input, counts.cacheRead, counts.cacheWrite = u.InputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens
@@ -133,6 +248,8 @@ func (a *Anthropic) Stream(ctx context.Context, system, prompt string) (<-chan l
 
 		if err := stream.Err(); err != nil {
 			errChan <- err
+		} else if !stopped {
+			errChan <- errEndedEarly
 		} else if usage != nil || truncated {
 			select {
 			case out <- llm.Response{Usage: usage, Truncated: truncated, Time: time.Now()}:
@@ -152,42 +269,168 @@ func (a *Anthropic) Generate(ctx context.Context, system, prompt string) (llm.Re
 	}
 
 	params := a.params(system, prompt)
+	params.MaxTokens = a.outputCap(ctx)
+	wait := a.retryWait
+	if wait <= 0 {
+		wait = defaultRetryWait
+	}
+	for attempt := 0; ; attempt++ {
+		resp, err := a.generateOnce(ctx, params)
+		if err == nil || attempt == streamRetries || !retryable(err) {
+			return resp, err
+		}
+		select {
+		case <-ctx.Done():
+			return llm.Response{}, ctx.Err()
+		case <-time.After(wait << attempt):
+		}
+	}
+}
 
-	resp, err := a.client.Messages.New(ctx, params)
-	if err != nil {
+// streamRetries is how many more times Generate tries a call that failed
+// mid-stream (see retryable): as many as the SDK retries a request.
+const streamRetries = 2
+
+// defaultRetryWait is the wait before Generate's first retry; it doubles
+// for each one after.
+const defaultRetryWait = time.Second
+
+// retryable reports whether err is a failure Generate tries again: an
+// overload or server error sent as an event once the stream had started,
+// or a stream that ended early, closed or broken. The SDK retried these for the plain request
+// Generate used to send, but can't once a stream's 2xx has arrived. An
+// error with another status was the SDK's to retry, and it has.
+func retryable(err error) bool {
+	if errors.Is(err, errEndedEarly) || errors.Is(err, errDisconnected) {
+		return true
+	}
+	var apiErr *anthropic.Error
+
+	if !errors.As(err, &apiErr) || !success(apiErr.StatusCode) {
+		return false
+	}
+	t := apiErr.Type()
+
+	return t == anthropic.ErrorTypeOverloadedError || t == anthropic.ErrorTypeAPIError
+}
+
+// success reports whether status opens a stream, as the SDK takes it.
+func success(status int) bool { return status >= 200 && status < 300 }
+
+// readFailure reports whether err, from a stream whose response arrived,
+// is the body failing to arrive, not a response that is wrong and would be
+// wrong again: an error event, an event that doesn't parse, an event line
+// too long to read or a body that doesn't decompress. A broken connection,
+// a reset or an HTTP/2 stream reset each reach the reader as a different
+// error, some unexported, so none is named.
+func readFailure(err error) bool {
+	var apiErr *anthropic.Error
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	var flateErr flate.CorruptInputError
+	switch {
+	case errors.As(err, &apiErr), errors.As(err, &syntaxErr), errors.As(err, &typeErr), errors.As(err, &flateErr):
+		return false
+	}
+
+	return !errors.Is(err, bufio.ErrTooLong) && !errors.Is(err, gzip.ErrHeader) && !errors.Is(err, gzip.ErrChecksum)
+}
+
+// generateOnce streams the call and puts the message together: see
+// maxTokens. A stream also keeps the connection busy through a long answer.
+func (a *Anthropic) generateOnce(ctx context.Context, params anthropic.MessageNewParams) (llm.Response, error) {
+	// opened is whether the request's last attempt got a 2xx: a failure
+	// after it is the body's, which only Generate can retry; one before
+	// it the SDK has retried already.
+	var opened bool
+	recordOpened := option.WithMiddleware(func(r *http.Request, next option.MiddlewareNext) (*http.Response, error) {
+		resp, err := next(r)
+		opened = err == nil && resp != nil && success(resp.StatusCode)
+		return resp, err
+	})
+
+	stream := a.client.Messages.NewStreaming(ctx, params, contextWindowBeta, recordOpened)
+	defer func() { _ = stream.Close() }()
+	var message anthropic.Message
+	var stopped bool
+	// limit is the first limit the model stopped at: Accumulate keeps
+	// only the last delta's stop reason, and a later one without a reason
+	// doesn't undo the cut.
+	var limit anthropic.StopReason
+	for stream.Next() {
+		event := stream.Current()
+		if err := message.Accumulate(event); err != nil {
+			return llm.Response{}, fmt.Errorf("anthropic response: %w", err)
+		}
+
+		switch ev := event.AsAny().(type) {
+		case anthropic.MessageDeltaEvent:
+			if limit == "" && atLimit(ev.Delta.StopReason) {
+				limit = ev.Delta.StopReason
+			}
+		case anthropic.MessageStopEvent:
+			stopped = true
+		}
+	}
+
+	if err := stream.Err(); err != nil {
+		if opened && !stopped && ctx.Err() == nil && readFailure(err) {
+			err = fmt.Errorf("%w: %w", errDisconnected, err)
+		}
 		return llm.Response{}, fmt.Errorf("anthropic request failed: %w", err)
+	}
+
+	if limit == "" && atLimit(message.StopReason) {
+		limit = message.StopReason
+	}
+
+	if !stopped {
+		return llm.Response{}, errEndedEarly
 	}
 
 	// Thinking blocks can come before the text, and the text can be split
 	// across several blocks, so join every text block.
 	var text strings.Builder
-	types := make([]string, 0, len(resp.Content))
-	for _, block := range resp.Content {
+	types := make([]string, 0, len(message.Content))
+	for _, block := range message.Content {
 		types = append(types, block.Type)
 		if tb, ok := block.AsAny().(anthropic.TextBlock); ok {
 			text.WriteString(tb.Text)
 		}
 	}
+
 	if text.Len() == 0 {
 		blocks := "none"
 		if len(types) > 0 {
 			blocks = strings.Join(types, ", ")
 		}
-		return llm.Response{}, fmt.Errorf("no text in anthropic response (content blocks: %s; stop reason: %s)", blocks, resp.StopReason)
+
+		reason := message.StopReason
+		if limit != "" {
+			reason = limit
+		}
+
+		return llm.Response{}, fmt.Errorf("no text in anthropic response (content blocks: %s; stop reason: %s)", blocks, reason)
 	}
 
 	return llm.Response{
 		Content: text.String(),
 		Time:    time.Now(),
 		Usage: usageCounts{
-			input:      resp.Usage.InputTokens,
-			cacheRead:  resp.Usage.CacheReadInputTokens,
-			cacheWrite: resp.Usage.CacheCreationInputTokens,
-			output:     resp.Usage.OutputTokens,
+			input:      message.Usage.InputTokens,
+			cacheRead:  message.Usage.CacheReadInputTokens,
+			cacheWrite: message.Usage.CacheCreationInputTokens,
+			output:     message.Usage.OutputTokens,
 		}.usage(),
-		Truncated: atLimit(resp.StopReason),
+		Truncated: limit != "",
 	}, nil
 }
+
+// contextWindowBeta makes a model older than Claude Sonnet 4.5 stop at its
+// context window, as newer ones do, instead of rejecting a request whose
+// prompt and max_tokens together pass it: a larger max_tokens would
+// otherwise shrink the prompt such a model takes. atLimit reports the stop.
+var contextWindowBeta = option.WithHeaderAdd("anthropic-beta", string(anthropic.AnthropicBetaModelContextWindowExceeded2025_08_26))
 
 // atLimit says whether the model stopped because it ran out of room for
 // its answer.
