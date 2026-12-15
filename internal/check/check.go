@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/ionut-t/bark/v2/internal/debuglog"
 	"github.com/ionut-t/bark/v2/internal/enclosing"
@@ -965,22 +966,39 @@ const minEvidence = 3
 
 // contains reports whether every line of evidence is part of some line of
 // code, and at least one line is long enough to count. Models often trim a
-// quoted line or quote only part of it, so a substring is enough.
+// quoted line or quote only part of it, so a substring is enough. The raw
+// and number-stripped normalised lines are tried before stripping diff
+// markers so lines like "123456:", "123: x" or "10\t- x" still match.
 func (c corpus) contains(evidence string) bool {
 	found := false
-	for l := range strings.SplitSeq(evidence, "\n") {
-		l = normalise(stripEvidenceLine(l))
-		if l == "" || elided(l) {
+	for raw := range strings.SplitSeq(evidence, "\n") {
+		rawNorm := normalise(raw)
+		if rawNorm == "" || elided(rawNorm) || numberedBlank(raw) {
 			continue
 		}
-		if len(l) < minEvidence {
+
+		if len(rawNorm) >= minEvidence && c.has(rawNorm) {
+			found = true
 			continue
 		}
+
+		numNorm := normalise(stripEvidenceNumber(raw))
+		if numNorm != rawNorm && !elided(numNorm) && len(numNorm) >= minEvidence && c.has(numNorm) {
+			found = true
+			continue
+		}
+
+		l := normalise(stripEvidenceLine(raw))
+		if l == "" || elided(l) || len(l) < minEvidence {
+			continue
+		}
+
 		if !c.has(l) {
 			return false
 		}
 		found = true
 	}
+
 	return found
 }
 
@@ -1021,21 +1039,33 @@ func stripLineNumber(l string) string {
 // stripEvidenceLine removes a line number or diff marker the model copied
 // along with the code despite being asked not to.
 func stripEvidenceLine(l string) string {
+	t := strings.TrimLeft(stripEvidenceNumber(l), " \t")
+	if len(t) > 1 && (t[0] == '+' || t[0] == '-') && (t[1] == ' ' || t[1] == '\t') {
+		t = t[1:]
+	}
+	return t
+}
+
+// numberedBlank reports whether a line of evidence is only a line number
+// and whitespace (as normalise defines it, "\r" included): a quoted
+// blank line, not code.
+func numberedBlank(l string) bool {
+	return normalise(stripEvidenceNumber(l)) == "" && strings.TrimFunc(l, func(r rune) bool {
+		return (r >= '0' && r <= '9') || unicode.IsSpace(r)
+	}) == ""
+}
+
+// stripEvidenceNumber removes a leading line number and its separator, if any.
+func stripEvidenceNumber(l string) string {
 	t := strings.TrimLeft(l, " ")
 	i := 0
 	for i < len(t) && t[i] >= '0' && t[i] <= '9' {
 		i++
 	}
 	if i > 0 && i < len(t) && strings.ContainsRune("\t:| ", rune(t[i])) {
-		t = t[i+1:]
-	} else {
-		t = l
+		return t[i+1:]
 	}
-	t = strings.TrimLeft(t, " \t")
-	if len(t) > 1 && (t[0] == '+' || t[0] == '-') && (t[1] == ' ' || t[1] == '\t') {
-		t = t[1:]
-	}
-	return t
+	return l
 }
 
 // normalise collapses runs of whitespace so indentation and spacing

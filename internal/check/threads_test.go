@@ -173,6 +173,31 @@ func TestApplyThreadsFixedElsewhere(t *testing.T) {
 	assert.Equal(t, map[int]string{1: notAdded, 2: notAdded, 3: notAdded, 4: notAdded}, open)
 }
 
+// A numbered blank line quotes no code, even when its number is part of
+// an added line.
+func TestApplyThreadsFixedElsewhereNumberedBlank(t *testing.T) {
+	t.Parallel()
+
+	const diff = `diff --git a/c.go b/c.go
+--- a/c.go
++++ b/c.go
+@@ -1,1 +1,2 @@
+     1  package a
+     2 +const limit = 1000
+`
+	threads := []Thread{elsewhereThread(), elsewhereThread(), elsewhereThread()}
+	verdicts := parseThreadVerdicts(strings.Join([]string{
+		`{"thread":1,"verdict":"fixed","evidence":"100\t","reason":"A numbered blank."}`,
+		`{"thread":2,"verdict":"fixed","evidence":"100  \n","reason":"A numbered blank."}`,
+		`{"thread":3,"verdict":"fixed","evidence":"100\t\r\n","reason":"A numbered blank."}`,
+	}, "\n"))
+
+	in := Input{Diff: diff, Files: map[string]string{"b.go": fileB}, Threads: threads}
+	fixed, open := applyThreads(in, nil, verdicts, "the check gave no verdict")
+	assert.Empty(t, fixed)
+	assert.Len(t, open, 3)
+}
+
 func TestRunWithOnlyThreads(t *testing.T) {
 	t.Parallel()
 
@@ -313,6 +338,170 @@ if _, err := run(ctx, payload, "api", "--method", "POST",`
 	continue
 }`
 	assert.False(t, newCode(unchanged, string(before), string(after)))
+}
+
+// Removing text from the start or end of a line leaves a substring of the
+// old line, so newLine rejects every quote from it. Matching a whole line
+// of the new file that wasn't a whole line before lets the fix resolve its
+// thread while still rejecting partial or unchanged quotes.
+func TestNewCodeTrimmedLine(t *testing.T) {
+	t.Parallel()
+
+	const (
+		paragraph = "Cache entries expire after one hour unless refreshed by a newer snapshot."
+		before    = "## Cache layout\n\n" +
+			paragraph + " Stale rows are cleared on reload.\n" +
+			"- Retry failed reads once. Log every retry.\n" +
+			"- Unchanged bullet.\n" +
+			"\t// handle(x)\n" +
+			"\tif ok { return err }\n" +
+			"\tval := 1 // todo\n" +
+			"\tx // short\n" +
+			"12345678901234567890: obsolete\n" +
+			"123: x obsolete\n" +
+			"123: ... obsolete\n"
+		after = "## Cache layout\n\n" +
+			paragraph + "\n" +
+			"- Retry failed reads once.\n" +
+			"- Unchanged bullet.\n" +
+			"Unchanged bullet.\n" +
+			"\thandle(x)\n" +
+			"\treturn err\n" +
+			"  val := 1\n" +
+			"\tx\n" +
+			"12345678901234567890:\n" +
+			"123: x\n" +
+			"123: ...\n"
+	)
+
+	tests := []struct {
+		name     string
+		evidence string
+		want     bool
+	}{
+		{"end removed, whole line", paragraph, true},
+		{"end removed, only part of line", "unless refreshed by a newer snapshot.", false},
+		{"end removed, with line number", "3\t" + paragraph, true},
+		{"end removed, with diff marker", "+ " + paragraph, true},
+		{"end removed, with partial context line", "Cache layout\n" + paragraph, true},
+		{"start removed (uncommented)", "handle(x)", true},
+		{"both ends removed", "return err", true},
+		{"markdown bullet trimmed", "- Retry failed reads once.", true},
+		{"markdown bullet trimmed, with line number", "4\t- Retry failed reads once.", true},
+		{"markdown bullet trimmed, with diff marker", "+ - Retry failed reads once.", true},
+		{"unchanged markdown bullet isn't stripped into added line", "- Unchanged bullet.", false},
+		{"trimmed line with different indentation", "\tval := 1", true},
+		{"trimmed to shorter than minEvidence", "x", false},
+		{"unchanged heading", "## Cache layout", false},
+		{"stripped to empty, raw whole line", "12345678901234567890:", true},
+		{"stripped to empty, with line number", "10\t12345678901234567890:", true},
+		{"stripped to empty, with diff marker", "+ 12345678901234567890:", true},
+		{"stripped to short, raw whole line", "123: x", true},
+		{"stripped to elided, raw whole line", "123: ...", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, newCode(tt.evidence, before, after))
+		})
+	}
+
+	t.Run("trimmed line already exists elsewhere in before", func(t *testing.T) {
+		t.Parallel()
+
+		before := "func a() {\n\treturn err\n}\nfunc b() {\n\tif ok { return err }\n}\n"
+		after := "func a() {\n\treturn err\n}\nfunc b() {\n\treturn err\n}\n"
+		assert.False(t, newCode("return err", before, after), "alone it matches the line already in a")
+		assert.True(t, newCode("func b() {\n\treturn err", before, after), "whole lines now adjacent in b")
+		assert.False(t, newCode("func a() {\n\treturn err", before, after), "unchanged lines in a")
+	})
+
+	t.Run("partial context line doesn't hide newly adjacent whole pair", func(t *testing.T) {
+		t.Parallel()
+
+		before := "header alpha\nprefix payload value\nfooter note extra\n---\npayload value\nfooter note\n"
+		after := "header alpha\npayload value\nfooter note extra\n---\npayload value\nfooter note\n"
+		evidence := "header alpha\npayload value\nfooter note"
+		assert.True(t, newCode(evidence, before, after))
+		assert.False(t, newCode(evidence, before, before))
+	})
+
+	t.Run("partial quote of unchanged marker line isn't reinterpreted", func(t *testing.T) {
+		t.Parallel()
+
+		before := "- Retry failed reads once. Add jitter.\nRetry failed reads once. Old note.\n+ alpha beta gamma\nalpha beta extra\n"
+		after := "- Retry failed reads once. Add jitter.\nRetry failed reads once.\n+ alpha beta gamma\nalpha beta\n"
+		assert.False(t, newCode("- Retry failed reads once.", before, after))
+		assert.False(t, newCode("1\t- Retry failed reads once.", before, after))
+		assert.False(t, newCode("+ alpha beta", before, after))
+		assert.True(t, newCode("Retry failed reads once.", before, after))
+		assert.True(t, newCode("alpha beta", before, after))
+	})
+
+	t.Run("numbered partial quote keeps literal marker in adjacency check", func(t *testing.T) {
+		t.Parallel()
+
+		before := "header alpha\npayload value\n---\nother header\n- payload value extra\n"
+		after := "header alpha\npayload value\n---\nheader alpha\n- payload value extra\n"
+		assert.True(t, newCode("4\theader alpha\n5\t- payload value", before, after))
+		assert.False(t, newCode("4\theader alpha\n5\t- payload value", before, before))
+	})
+
+	t.Run("numbered blank line doesn't break adjacency", func(t *testing.T) {
+		t.Parallel()
+
+		before := "const limit = 100\na()\nb()\nc()\n"
+		after := "const limit = 100\na()\n\nc()\n"
+		assert.True(t, newCode("2\ta()\n10\t\n4\tc()", before, after))
+	})
+
+	t.Run("indentation-only change is not new code", func(t *testing.T) {
+		t.Parallel()
+
+		before := "func f() {\n\treturn err\n}\n"
+		after := "func f() {\n\t\treturn err\n}\n"
+		assert.False(t, newCode("return err", before, after))
+		assert.False(t, newCode("func f() {\n\t\treturn err", before, after))
+	})
+}
+
+// Regression test for #296: a thread fixed by removing a sentence from the
+// end of a one-line paragraph (or trimming a numeric key or numbered short
+// bullet) resolves when the check quotes the whole trimmed line, and stays
+// open when it quotes only part of it.
+func TestApplyThreadsFixedByTrimmingLine(t *testing.T) {
+	t.Parallel()
+
+	const (
+		kept   = "Cache entries expire after one hour unless refreshed by a newer snapshot."
+		before = "## Cache layout\n\n" + kept + " Stale rows are cleared on reload.\n12345678901234567890: obsolete\n- x obsolete\n"
+		now    = "## Cache layout\n\n" + kept + "\n12345678901234567890:\n- x\n"
+	)
+	thread := Thread{
+		Point:   findings.Finding{File: "docs/cache.md", Line: 3, EndLine: 3, Title: "Drop stray sentence", Body: "Remove the last sentence.", Commit: postedOn},
+		Line:    3,
+		EndLine: 3,
+		Before:  before,
+	}
+	in := Input{
+		Diff:    diff,
+		Files:   map[string]string{"docs/cache.md": now},
+		Threads: []Thread{thread, thread, thread, thread},
+	}
+	verdicts := parseThreadVerdicts(strings.Join([]string{
+		fmt.Sprintf(`{"thread":1,"verdict":"fixed","evidence":%q,"reason":"The sentence was removed from the paragraph."}`, kept),
+		`{"thread":2,"verdict":"fixed","evidence":"unless refreshed by a newer snapshot.","reason":"The sentence was removed."}`,
+		`{"thread":3,"verdict":"fixed","evidence":"12345678901234567890:","reason":"The obsolete suffix was removed."}`,
+		`{"thread":4,"verdict":"fixed","evidence":"5\t- x","reason":"The obsolete text was removed from the bullet."}`,
+	}, "\n"))
+
+	fixed, open := applyThreads(in, nil, verdicts, "the check gave no verdict")
+	assert.Equal(t, map[int]string{
+		0: "The sentence was removed from the paragraph.",
+		2: "The obsolete suffix was removed.",
+		3: "The obsolete text was removed from the bullet.",
+	}, fixed)
+	assert.Equal(t, map[int]string{1: "the check called it fixed, but the code it quoted was already there when the point was raised"}, open)
 }
 
 // A line of the check's answer that isn't valid JSON (here, quotes left

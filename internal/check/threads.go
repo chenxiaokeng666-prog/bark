@@ -253,34 +253,173 @@ func withoutRepeated(fixed, open map[int]string, in Input, fs []findings.Finding
 }
 
 // newCode reports whether evidence shows code that changed since before:
-// a line that wasn't there (newLine), or two or more lines that are
-// together in now but weren't in before, as when a fix reorders code or
-// removes a line. Lines elided with "..." split the evidence into parts,
-// each judged on its own.
+// a line that wasn't part of before (newLine), a whole line of now that
+// wasn't a whole line of before (as when a fix trims a line's start or
+// end), or two or more lines that are together in now but weren't in
+// before (as when a fix reorders code or removes a line). Lines elided
+// with "..." split the evidence into parts, each judged on its own.
 func newCode(evidence, before, now string) bool {
 	if newLine(evidence, before) {
 		return true
 	}
+
 	old, cur := codeLines(before), codeLines(now)
-	var part []string
-	judge := func() bool {
-		ok := len(part) >= 2 && slices.ContainsFunc(part, func(l string) bool { return len(l) >= minEvidence }) &&
-			together(part, cur) && !together(part, old)
+	var part, whole []string
+	judgePart := func() bool {
+		ok := len(part) >= 2 && hasLongLine(part) && together(part, cur) && !together(part, old)
 		part = part[:0]
 		return ok
 	}
-	for l := range strings.SplitSeq(evidence, "\n") {
-		l = normalise(stripEvidenceLine(l))
-		switch {
-		case elided(l):
-			if judge() {
+
+	judgeWhole := func() bool {
+		ok := hasNewExactSubrange(whole, cur, old)
+		whole = whole[:0]
+		return ok
+	}
+
+	for raw := range strings.SplitSeq(evidence, "\n") {
+		rawNorm := normalise(raw)
+		if rawNorm == "" {
+			continue
+		}
+
+		if elided(rawNorm) {
+			if judgePart() || judgeWhole() {
 				return true
 			}
-		case l != "":
+			continue
+		}
+
+		if text, isWhole, ok := matchLine(raw, cur); ok {
+			if isWhole {
+				if len(text) >= minEvidence && !slices.Contains(old, text) {
+					return true
+				}
+				whole = append(whole, text)
+			} else if judgeWhole() {
+				return true
+			}
+			part = append(part, text)
+			continue
+		}
+
+		l := normalise(stripEvidenceLine(raw))
+		if elided(l) {
+			if judgePart() || judgeWhole() {
+				return true
+			}
+			continue
+		}
+
+		if l != "" {
+			if judgeWhole() {
+				return true
+			}
 			part = append(part, l)
 		}
 	}
-	return judge()
+
+	return judgePart() || judgeWhole()
+}
+
+func hasLongLine(lines []string) bool {
+	return slices.ContainsFunc(lines, func(l string) bool { return len(l) >= minEvidence })
+}
+
+// hasNewExactSubrange reports whether any contiguous subrange of at least
+// two whole lines in whole appears consecutively in cur and not in old.
+func hasNewExactSubrange(whole, cur, old []string) bool {
+	for i := 0; i+2 <= len(whole); i++ {
+		curLen := longestExactPrefix(whole[i:], cur)
+		if curLen < 2 || !hasLongLine(whole[i:i+curLen]) {
+			continue
+		}
+
+		if longestExactPrefix(whole[i:i+curLen], old) < curLen {
+			return true
+		}
+	}
+
+	return false
+}
+
+// matchLine resolves raw against cur, returning the matched normalised
+// text, whether it matched a whole line of cur, and whether it matched
+// at all. It tries raw as written before stripping a line number or an
+// added-line diff marker ("+ "), stopping at the first candidate that
+// appears in cur so a literal marker (such as "- " on a Markdown bullet)
+// isn't reinterpreted or lost.
+func matchLine(raw string, cur []string) (text string, whole, ok bool) {
+	if numberedBlank(raw) {
+		return "", false, false
+	}
+
+	numStripped := stripEvidenceNumber(raw)
+
+	candidates := []string{raw, numStripped, stripAddedMarker(numStripped)}
+	var prev string
+	for _, s := range candidates {
+		l := normalise(s)
+		if l == "" || l == prev {
+			continue
+		}
+
+		prev = l
+
+		if elided(l) {
+			return "", false, false
+		}
+
+		if slices.Contains(cur, l) {
+			return l, true, true
+		}
+
+		if containsSubstr(cur, l) {
+			return l, false, true
+		}
+	}
+
+	return "", false, false
+}
+
+func stripAddedMarker(l string) string {
+	t := strings.TrimLeft(l, " \t")
+
+	if len(t) > 1 && t[0] == '+' && (t[1] == ' ' || t[1] == '\t') {
+		return t[1:]
+	}
+
+	return t
+}
+
+func containsSubstr(lines []string, s string) bool {
+	for _, l := range lines {
+		if strings.Contains(l, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// longestExactPrefix returns the length of the longest prefix of part
+// that appears consecutively in lines.
+func longestExactPrefix(part, lines []string) int {
+	best := 0
+	for i := 0; i+best < len(lines); i++ {
+		k := 0
+		for k < len(part) && i+k < len(lines) && lines[i+k] == part[k] {
+			k++
+		}
+
+		if k > best {
+			best = k
+			if best == len(part) {
+				return best
+			}
+		}
+	}
+
+	return best
 }
 
 // codeLines returns the lines of file that aren't blank, normalised.
