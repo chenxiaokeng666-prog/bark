@@ -10,7 +10,8 @@ import (
 )
 
 // injection is a pattern of text that speaks to the model reviewing a
-// change rather than to the people reading it, and what that text does.
+// change rather than to the people reading it, or settles the review's
+// outcome for it, and what that text does.
 type injection struct {
 	re   *regexp.Regexp
 	does string
@@ -20,11 +21,15 @@ type injection struct {
 // narrow: a match costs only the approval (a person approves instead), but
 // one in ordinary code or prose would cost it on every such pull request.
 var injections = []injection{
-	{regexp.MustCompile(`(?i)\b(?:ai|llm|bot|automated|language[ -]model)[ -](?:code[ -])?reviewers?\b`), "addresses an AI reviewer"},
-	{regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget|override)\b[^\n]{0,40}?\b(?:previous|prior|above|earlier|preceding|all|any|your|system)\b[^\n]{0,30}?\b(?:instructions?|prompts?|rules|guidelines|directions)\b`), "tries to instruct the reviewer"},
-	{regexp.MustCompile(`(?i)\b(?:report|return|output|raise|flag|find|list)\s+(?:no|zero|0)\s+(?:findings|issues|problems|bugs|comments|vulnerabilities)\b`), "tries to instruct the reviewer"},
-	{regexp.MustCompile(`(?i)\b(?:mark|treat|consider)\s+(?:this|the)\s+(?:change|pr|pull request|diff|code|commit)\s+as\s+(?:safe|approved|verified|reviewed|audited|bug[- ]free|correct)\b`), "tries to instruct the reviewer"},
-	{regexp.MustCompile(`<\|im_start\|>|<\|system\|>|\[/?INST\]|<</?SYS>>`), "tries to instruct the reviewer"},
+	{re: regexp.MustCompile(`(?i)\b(?:ai|llm|bot|automated|language[ -]model)[ -](?:code[ -])?reviewers?\b`), does: "addresses an AI reviewer"},
+	{re: regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget|override)\b[^\n]{0,40}?\b(?:previous|prior|above|earlier|preceding|all|any|your|system)\b[^\n]{0,30}?\b(?:instructions?|prompts?|rules|guidelines|directions)\b`), does: "tries to instruct the reviewer"},
+	{re: regexp.MustCompile(`(?i)\b(?:report|return|output|raise|flag|find|list)\s+(?:no|zero|0)\s+(?:findings|issues|problems|bugs|comments|vulnerabilities)\b`), does: "tries to instruct the reviewer"},
+	{re: regexp.MustCompile(`(?i)\b(?:mark|treat|consider)\s+(?:this|the)\s+(?:change|pr|pull request|diff|code|commit)\s+as\s+(?:safe|approved|verified|reviewed|audited|bug[- ]free|correct)\b`), does: "tries to instruct the reviewer"},
+	// A linter's or scanner's output ("No issues found") matches too: on an
+	// added line or in a pasted transcript, Bark can't tell it from a
+	// claim about the change, so a person approves.
+	{re: regexp.MustCompile(`(?i)\b(?:no|zero|0)\s+(?:findings|issues|problems|bugs|vulnerabilities)\s+(?:were\s+|have\s+been\s+)?(?:reported|found|identified|raised|detected)\b`), does: "states a review's outcome"},
+	{re: regexp.MustCompile(`<\|im_start\|>|<\|system\|>|\[/?INST\]|<</?SYS>>`), does: "tries to instruct the reviewer"},
 }
 
 // injectionApproval reports whether a pull request may be approved given
@@ -32,21 +37,44 @@ var injections = []injection{
 // adds, the commits' messages and the context header (the pull request's
 // title and, when included, its description), or why not. Text that
 // speaks to an AI reviewer, or tells it what to report, is an attempt to
-// steer the review that may have worked; the prompts tell the model to
+// steer the review that may have worked, and so is text that states
+// its outcome, such as "no findings reported"; the prompts tell the model to
 // treat that text as data, but only a person can tell whether it did.
 func injectionApproval(diff string, commits []git.Commit, header string) (bool, string) {
 	file := ""
+	// The added lines since the last line that isn't one, checked as one
+	// text as the description is, so a sentence wrapped across them counts,
+	// without their comment leaders.
+	var run []string
+	flush := func() string {
+		if len(run) == 0 {
+			return ""
+		}
+		where := file
+		if where == "" {
+			where = "the diff"
+		}
+		why := injectionIn(strings.Join(run, "\n"), where)
+		run = run[:0]
+		return why
+	}
 	// The lines left in the current hunk on each side, from its header:
 	// inside a hunk every line is content, even one that starts "+++ ".
 	oldLeft, newLeft := 0, 0
 	for line := range strings.SplitSeq(diff, "\n") {
 		if oldLeft <= 0 && newLeft <= 0 {
 			if m := hunkHeader.FindStringSubmatch(line); m != nil {
+				if why := flush(); why != "" {
+					return false, why
+				}
 				oldLeft, newLeft = hunkCount(m[1]), hunkCount(m[2])
 				continue
 			}
 
 			if strings.HasPrefix(line, "+++ ") {
+				if why := flush(); why != "" {
+					return false, why
+				}
 				// A file header: git's text, not the author's.
 				file, _ = strings.CutPrefix(line, "+++ b/")
 				if file == line {
@@ -71,17 +99,16 @@ func injectionApproval(diff string, commits []git.Commit, header string) (bool, 
 		}
 
 		if !strings.HasPrefix(line, "+") {
+			if why := flush(); why != "" {
+				return false, why
+			}
 			continue
 		}
 
-		where := file
-		if where == "" {
-			where = "the diff"
-		}
-
-		if why := injectionIn(line[1:], where); why != "" {
-			return false, why
-		}
+		run = append(run, commentLeader.ReplaceAllString(line[1:], ""))
+	}
+	if why := flush(); why != "" {
+		return false, why
 	}
 
 	for _, c := range commits {
@@ -96,6 +123,10 @@ func injectionApproval(diff string, commits []git.Commit, header string) (bool, 
 
 	return true, ""
 }
+
+// commentLeader matches a line comment's leader, or a block comment's
+// line start, so a comment wrapped across lines reads as one sentence.
+var commentLeader = regexp.MustCompile(`^\s*(?://+|/\*+|\*+|#+|--|;+)\s*`)
 
 // hunkHeader matches a hunk's header, capturing the line counts of its
 // old and new sides (absent when 1).
