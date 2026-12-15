@@ -2,6 +2,7 @@ package git
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,9 +17,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ionut-t/bark/v2/internal/github"
 )
+
+// gitWaitDelay is how long a git command's output is waited for once ctx
+// has killed it: a process git started, such as a lazy fetch in a partial
+// clone, can keep it open past the deadline.
+const gitWaitDelay = time.Second
 
 var (
 	ErrNotAGitRepository     = errors.New("not a git repository")
@@ -106,20 +113,80 @@ func GetCommits(ctx context.Context, limit int) ([]Commit, error) {
 	return parseCommits(output), nil
 }
 
-// GetCommit returns a single commit.
-func GetCommit(ctx context.Context, hash string) (*Commit, error) {
-	cmd := exec.CommandContext(ctx, "git", "show", "-s", "-z", commitFormat, hash)
+// GetCommit returns the commit rev names, and fails with "<rev> is not a
+// commit" when it names none: a range, a tree or a file isn't one, and a
+// tag gives the commit it points at. Any other failure, such as a
+// repository git can't read, keeps git's own message.
+func GetCommit(ctx context.Context, rev string) (*Commit, error) {
+	// rev is resolved as is first: a suffix would change a message search
+	// (:/text), which takes the rest of its argument.
+	object, err := verifyRev(ctx, "--end-of-options", rev)
+	if err == nil {
+		object, err = verifyRev(ctx, object+"^{commit}")
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 && ctx.Err() == nil {
+			// The object is there but isn't a commit as git reads it: a
+			// tree, say, or one whose content doesn't match its ID. Git's
+			// message says which.
+			if msg := strings.TrimSpace(string(exitErr.Stderr)); msg != "" {
+				return nil, fmt.Errorf("%s is not a commit: %s", rev, msg)
+			}
+			err = errNoSuchRev
+		}
+	}
+	if errors.Is(err, errNoSuchRev) {
+		return nil, fmt.Errorf("%s is not a commit", rev)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get commit %s: %w", rev, err)
+	}
+
+	cmd := exec.CommandContext(ctx, "git", "show", "-s", "-z", commitFormat, object)
+	cmd.WaitDelay = gitWaitDelay
 	output, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get commit %s: %w", hash, err)
+		return nil, fmt.Errorf("failed to get commit %s: %w", rev, gitError(err))
 	}
 
 	commits := parseCommits(output)
 	if len(commits) == 0 {
-		return nil, nil
+		return nil, fmt.Errorf("%s is not a commit", rev)
 	}
 
 	return &commits[0], nil
+}
+
+// errNoSuchRev is verifyRev's error when its revision names no one object.
+var errNoSuchRev = errors.New("no such revision")
+
+// verifyRev resolves the revision args end with to one object's ID, with
+// git rev-parse --verify, which takes no ranges.
+func verifyRev(ctx context.Context, args ...string) (string, error) {
+	args = append([]string{"rev-parse", "--verify", "--quiet"}, args...)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.WaitDelay = gitWaitDelay
+	output, err := cmd.Output()
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 && ctx.Err() == nil &&
+		len(bytes.TrimSpace(exitErr.Stderr)) == 0 {
+		// --quiet exits 1, silently, when the revision names no object.
+		// It exits 1 too when it can't read a ref or an object, but then
+		// says why, which gitError keeps.
+		return "", errNoSuchRev
+	}
+	if err != nil {
+		return "", gitError(err)
+	}
+	return strings.TrimSpace(string(output)), nil
+}
+
+// gitError is err from a git command run with Output, with what git said
+// on stderr when it exited with an error.
+func gitError(err error) error {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		if msg := strings.TrimSpace(string(exitErr.Stderr)); msg != "" {
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+	}
+	return err
 }
 
 // GetDiff returns the diff for a given commit hash.

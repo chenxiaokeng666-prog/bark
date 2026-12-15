@@ -11,6 +11,7 @@ import (
 
 	"github.com/ionut-t/bark/v2/internal/config"
 	"github.com/ionut-t/bark/v2/internal/plain"
+	"github.com/ionut-t/bark/v2/tui"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -137,6 +138,47 @@ func TestPlainSourceError(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Each source flag starts the TUI on its review option; --hash on the
+// commit one, as if --commit had picked it, not on the options to pick.
+func TestTUIReviewOption(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, tui.ReviewOptionNone, tuiReviewOption(false, false, false, "", "", ""))
+	assert.Equal(t, tui.ReviewOptionCurrentChanges, tuiReviewOption(true, false, false, "", "", ""))
+	assert.Equal(t, tui.ReviewOptionStagedChanges, tuiReviewOption(false, true, false, "", "", ""))
+	assert.Equal(t, tui.ReviewOptionCommit, tuiReviewOption(false, false, true, "", "", ""))
+	assert.Equal(t, tui.ReviewOptionCommit, tuiReviewOption(false, false, false, "abc1234", "", ""))
+	assert.Equal(t, tui.ReviewOptionBranch, tuiReviewOption(false, false, false, "", "main", ""))
+	assert.Equal(t, tui.ReviewPR, tuiReviewOption(false, false, false, "", "", "7"))
+}
+
+// --hash is resolved before the review starts, so a hash that names no
+// commit fails the command, which the TUI's exit status can't do, and the
+// review reads the commit it names, not a range.
+func TestHashCommit(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "first"},
+	} {
+		require.NoError(t, exec.Command("git", args...).Run())
+	}
+	head, err := exec.Command("git", "rev-parse", "HEAD").Output()
+	require.NoError(t, err)
+
+	commit, err := hashCommit(t.Context(), "")
+	require.NoError(t, err)
+	assert.Nil(t, commit, "no --hash")
+
+	commit, err = hashCommit(t.Context(), string(head[:7]))
+	require.NoError(t, err)
+	require.NotNil(t, commit)
+	assert.Equal(t, strings.TrimSpace(string(head)), commit.Hash)
+
+	_, err = hashCommit(t.Context(), "no-such-commit")
+	assert.EqualError(t, err, "--hash: no-such-commit is not a commit")
 }
 
 // A pull request in another repository is reviewed with the user's own

@@ -74,6 +74,7 @@ type Model struct {
 	commits        commitsModel
 	selectedCommit *git.Commit
 	selectCommit   bool
+	hashCommit     *git.Commit
 
 	stagedOnly bool
 
@@ -155,6 +156,9 @@ type Options struct {
 	// checked-out one, so its .bark/reviewer.md and .bark/review.md don't
 	// apply.
 	OtherRepository bool
+	// Commit is the commit to review, as if picked from the list
+	// SelectCommit shows; ReviewOption is ReviewOptionCommit with it.
+	Commit *git.Commit
 }
 
 func New(options Options) *Model {
@@ -202,6 +206,7 @@ func New(options Options) *Model {
 		config:               options.Config,
 		paths:                options.Paths,
 		selectCommit:         options.SelectCommit,
+		hashCommit:           options.Commit,
 		reviewerName:         options.ReviewerName,
 		instructionValues:    options.Instructions,
 		branch:               options.Branch,
@@ -423,7 +428,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, loadCommitsCmd(defaultCommitLimit)
 
 	case commitsLoadedMsg:
-		if msg.err != nil {
+		if msg.err != nil && m.hashCommit == nil {
 			m.error = msg.err
 			return m, nil
 		}
@@ -431,6 +436,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.commits = newCommitsModel(msg.commits)
 		m.commits.setSize(m.width, m.height)
 		m.commits.setStyles(m.styles, m.isDarkMode)
+
+		if m.hashCommit != nil {
+			// The list is only there to go back to, to pick another, so
+			// the review goes on without it if it failed to load.
+			commit := *m.hashCommit
+			m.hashCommit = nil
+			return m, utils.DispatchMsg(commitSelectedMsg{commit: commit})
+		}
+
 		m.currentView = viewCommits
 
 	case commitSelectedMsg:

@@ -1,13 +1,17 @@
 package git
 
 import (
+	"bytes"
+	"compress/zlib"
 	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -359,6 +363,139 @@ func TestCommitParsing_PipeInFields(t *testing.T) {
 		assert.Len(t, commit.Hash, 40)
 		assert.Equal(t, wantAuthor, commit.Author)
 		assert.Equal(t, wantMessage, commit.Message)
+	})
+
+	// Only a commit is one: git show prints a tree or a file too, which
+	// must not parse as a commit.
+	t.Run("GetCommit of something else", func(t *testing.T) {
+		newRepoWithPipeCommit(t)
+
+		for _, rev := range []string{"HEAD^{tree}", "HEAD:pipe.txt", "no-such-commit", "--stat", "HEAD~1..HEAD", "^HEAD", "HEAD^!"} {
+			commit, err := GetCommit(t.Context(), rev)
+			require.Error(t, err, rev)
+			assert.True(t, strings.HasPrefix(err.Error(), rev+" is not a commit"), "%s: %v", rev, err)
+			assert.Nil(t, commit, rev)
+		}
+	})
+
+	// Any one revision is read as git reads it: a message search takes the
+	// rest of its argument, so nothing may be appended to it.
+	t.Run("GetCommit of a message search", func(t *testing.T) {
+		newRepoWithPipeCommit(t)
+
+		commit, err := GetCommit(t.Context(), ":/fix: a")
+		require.NoError(t, err)
+		require.NotNil(t, commit)
+		assert.Equal(t, wantMessage, commit.Message)
+	})
+
+	// A repository git can't read is not a bad revision: git says why.
+	t.Run("GetCommit in a broken repository", func(t *testing.T) {
+		dir := newRepoWithPipeCommit(t)
+		f, err := os.OpenFile(filepath.Join(dir, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0)
+		require.NoError(t, err)
+		_, err = f.WriteString("[core\n")
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+
+		_, err = GetCommit(t.Context(), "HEAD")
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "is not a commit")
+		assert.Contains(t, err.Error(), "bad config")
+	})
+
+	// git rev-parse --quiet exits 1 silently for a name that isn't there,
+	// but also exits 1 when it can't read a ref or an object, and then says
+	// why: that is kept, not taken for a name that isn't there.
+	t.Run("GetCommit of what git can't read", func(t *testing.T) {
+		// A loose ref file is a ref only in the files backend; git's
+		// messages are matched in English.
+		t.Setenv("GIT_DEFAULT_REF_FORMAT", "files")
+		t.Setenv("LC_ALL", "C")
+		dir := newRepoWithPipeCommit(t)
+		out, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+		require.NoError(t, err)
+		head := strings.TrimSpace(string(out))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".git", "refs", "heads", "broken"), []byte("garbage\n"), 0o644))
+
+		_, err = GetCommit(t.Context(), "broken")
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "is not a commit")
+		assert.Contains(t, err.Error(), "ignoring broken ref refs/heads/broken")
+
+		object := filepath.Join(dir, ".git", "objects", head[:2], head[2:])
+		require.NoError(t, os.Chmod(object, 0o644))
+		require.NoError(t, os.WriteFile(object, []byte("junk\n"), 0o644))
+
+		_, err = GetCommit(t.Context(), "HEAD~0")
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "is not a commit")
+		assert.Contains(t, err.Error(), "unable to unpack "+head)
+	})
+
+	// An object git reads but whose content doesn't match its ID fails the
+	// check that it is a commit with exit 1 too: git's message says so.
+	t.Run("GetCommit of a mismatched object", func(t *testing.T) {
+		t.Setenv("LC_ALL", "C") // git's message is matched in English
+		dir := newRepoWithPipeCommit(t)
+		out, err := exec.Command("git", "-C", dir, "rev-parse", "HEAD").Output()
+		require.NoError(t, err)
+		head := strings.TrimSpace(string(out))
+
+		var blob bytes.Buffer
+		w := zlib.NewWriter(&blob)
+		_, err = w.Write([]byte("blob 4\x00junk"))
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+		object := filepath.Join(dir, ".git", "objects", head[:2], head[2:])
+		require.NoError(t, os.Chmod(object, 0o644))
+		require.NoError(t, os.WriteFile(object, blob.Bytes(), 0o644))
+
+		_, err = GetCommit(t.Context(), "HEAD")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "hash mismatch "+head)
+	})
+
+	// The deadline holds even when git leaves a process behind that keeps
+	// its output open, as a lazy fetch in a partial clone can.
+	t.Run("GetCommit past its deadline", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("the stand-in git is a shell script")
+		}
+		bin := t.TempDir()
+		started := filepath.Join(bin, "holder.started")
+		// The stand-in starts a child that, once it has inherited the output,
+		// writes a marker and holds the output open while the marker exists
+		// (20s at most), then waits to be killed by the deadline. Sleeps are
+		// whole seconds, all POSIX sleep promises. The path comes in through
+		// the environment so it stays data, whatever characters the temp dir
+		// has.
+		script := "#!/bin/sh\n" +
+			"(: > \"$HOLDER_STARTED\" || exit 1; i=0; while [ -e \"$HOLDER_STARTED\" ] && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done) &\n" +
+			"exec sleep 20\n"
+		require.NoError(t, os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755))
+		t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+		t.Setenv("HOLDER_STARTED", started)
+		// Removing the marker stops the holder: unlike a kill by pid, it
+		// can't reach an unrelated process if the holder exited long ago.
+		t.Cleanup(func() { _ = os.Remove(started) })
+
+		const deadline = 500 * time.Millisecond
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), deadline)
+		defer cancel()
+		_, err := GetCommit(ctx, "HEAD")
+		elapsed := time.Since(start)
+
+		_, statErr := os.Stat(started)
+		require.NoError(t, statErr, "the stand-in never started the child that holds its output")
+
+		require.Error(t, err)
+		// Returning sooner than gitWaitDelay past the deadline means nothing
+		// held the output open after the kill. Taking that long is only a
+		// sign that something did: a slow runner could take it too.
+		assert.GreaterOrEqual(t, elapsed, deadline+gitWaitDelay, "returned without waiting on the output, so nothing held it open")
+		assert.Less(t, elapsed, deadline+5*time.Second, "waited on the child holding the output past the deadline")
 	})
 
 	t.Run("GetBranchCommits", func(t *testing.T) {

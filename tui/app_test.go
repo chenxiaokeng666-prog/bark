@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -196,6 +198,74 @@ func TestReviewOptionSetsStagedOnly(t *testing.T) {
 			assert.Equal(t, tt.want, asModel(m).stagedOnly)
 		})
 	}
+}
+
+// bark review --hash reviews that commit, as if it was picked from the
+// list, and going back from the reviewers shows the list, loaded already,
+// to pick another.
+func TestReviewHash(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "first"},
+	} {
+		require.NoError(t, exec.Command("git", args...).Run())
+	}
+	commit, err := git.GetCommit(t.Context(), "HEAD")
+	require.NoError(t, err)
+
+	var m tea.Model = Model{
+		config:               config.New("", config.Data{}),
+		width:                80,
+		height:               24,
+		currentView:          viewInit,
+		reviewOptions:        newReviewOptionsModel(styles.New(true), true),
+		selectedReviewOption: ReviewOptionCommit,
+		hashCommit:           commit,
+		individualTask:       true,
+	}
+	// Run the messages the commands send in turn, up to listing the
+	// reviewers, which needs a reviewers directory.
+	var msg tea.Msg = taskSelectedMsg{task: TaskReview}
+	for {
+		var cmd tea.Cmd
+		m, cmd = m.Update(msg)
+		msgs := cmdMsgs(t, cmd)
+		require.NotEmpty(t, msgs, "stopped before listing the reviewers")
+		if _, ok := msgs[0].(listReviewersMsg); ok {
+			break
+		}
+		msg = msgs[0]
+	}
+	require.NoError(t, asModel(m).error)
+	assert.Equal(t, commit, asModel(m).selectedCommit)
+	assert.True(t, asModel(m).selectCommit)
+	assert.Nil(t, asModel(m).hashCommit, "used once")
+
+	m, cmd := m.Update(cancelReviewerSelectionMsg{})
+	assert.Nil(t, cmd, "nothing left to load")
+	assert.Equal(t, viewCommits, asModel(m).currentView)
+	assert.Len(t, asModel(m).commits.list.Items(), 1, "the commit list to pick another")
+}
+
+// The commit list is only there to go back to: failing to load it must not
+// stop the review of the commit --hash named.
+func TestReviewHashWithoutCommitList(t *testing.T) {
+	commit := &git.Commit{Hash: "abc1234def5678"}
+	var m tea.Model = Model{
+		config:               config.New("", config.Data{}),
+		width:                80,
+		height:               24,
+		currentView:          viewInit,
+		selectedReviewOption: ReviewOptionCommit,
+		selectCommit:         true,
+		hashCommit:           commit,
+		individualTask:       true,
+	}
+
+	m, cmd := m.Update(commitsLoadedMsg{err: errors.New("git log timed out")})
+	require.NoError(t, asModel(m).error)
+	assert.Equal(t, commitSelectedMsg{commit: *commit}, runCmd(t, cmd))
 }
 
 // Going back from the review options to the task list must not leave a
