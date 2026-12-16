@@ -130,15 +130,21 @@ func DoubtedList(fs []Finding) string {
 // RaisedBeforeList renders findings that repeat a point raised before as a
 // Markdown list: each finding's heading and location, and the earlier point.
 func RaisedBeforeList(fs []Finding) string {
-	return setAsideList(fs, func(f Finding) string { return "Same point as: " + f.RaisedBefore })
+	return setAsideList(fs, raisedBeforeNote)
 }
 
 // DismissedList renders findings that repeat a point dismissed on the pull
 // request as a Markdown list: each finding's heading and location, and the
 // dismissed point.
 func DismissedList(fs []Finding) string {
-	return setAsideList(fs, func(f Finding) string { return "Dismissed point: " + f.Dismissed })
+	return setAsideList(fs, dismissedNote)
 }
+
+// raisedBeforeNote and dismissedNote are the lines under a repeat in
+// RaisedBeforeList and DismissedList.
+func raisedBeforeNote(f Finding) string { return "Same point as: " + f.RaisedBefore }
+
+func dismissedNote(f Finding) string { return "Dismissed point: " + f.Dismissed }
 
 func setAsideList(fs []Finding, why func(Finding) string) string {
 	var b strings.Builder
@@ -147,11 +153,18 @@ func setAsideList(fs []Finding, why func(Finding) string) string {
 		if loc := location(f); loc != "" {
 			fmt.Fprintf(&b, " `%s`", loc)
 		}
-		fmt.Fprintf(&b, "\n  %s\n", oneLine(why(f)))
+
+		if why != nil {
+			fmt.Fprintf(&b, "\n  %s", oneLine(why(f)))
+		}
+
+		b.WriteByte('\n')
 	}
+
 	if b.Len() > 0 {
 		b.WriteByte('\n')
 	}
+
 	return b.String()
 }
 
@@ -166,9 +179,10 @@ func PartialReviewNote(summary string) string {
 
 // CheckReport renders the outcome of Bark's check for a review that has
 // already been shown, so it can be appended to it: how many findings were
-// checked, which were doubted and which were raised before.
-func CheckReport(events []Event, checked int) string {
-	var doubted, repeats, dismissed []Finding
+// checked, which were doubted, raised before, dismissed, or lowered below
+// minSeverity and left out.
+func CheckReport(events []Event, checked int, minSeverity Severity) string {
+	var doubted, repeats, dismissed, lowered []Finding
 	for _, e := range events {
 		switch {
 		case e.Finding == nil:
@@ -178,12 +192,16 @@ func CheckReport(events []Event, checked int) string {
 			repeats = append(repeats, *e.Finding)
 		case e.Finding.Doubt != "":
 			doubted = append(doubted, *e.Finding)
+		case !e.Finding.Severity.AtLeast(minSeverity):
+			lowered = append(lowered, *e.Finding)
 		}
 	}
+
 	if checked == 0 {
 		return ""
 	}
-	if len(doubted) == 0 && len(repeats) == 0 && len(dismissed) == 0 {
+
+	if len(doubted) == 0 && len(repeats) == 0 && len(dismissed) == 0 && len(lowered) == 0 {
 		return fmt.Sprintf("## Bark's check\n\nA second pass checked %s against the code and kept %s.\n\n",
 			plural(checked, "finding"), them(checked))
 	}
@@ -195,13 +213,34 @@ func CheckReport(events []Event, checked int) string {
 	} else {
 		b.WriteString(". ")
 	}
+
 	if len(repeats) > 0 {
-		fmt.Fprintf(&b, "%d %s raised before on this pull request:\n\n%s", len(repeats), wasWere(len(repeats)), RaisedBeforeList(repeats))
+		list := setAsideList(repeats, func(f Finding) string {
+			return raisedBeforeNote(f) + belowMinNote(f, minSeverity)
+		})
+		fmt.Fprintf(&b, "%d %s raised before on this pull request:\n\n%s", len(repeats), wasWere(len(repeats)), list)
 	}
+
 	if len(dismissed) > 0 {
-		fmt.Fprintf(&b, "%d %s dismissed on this pull request:\n\n%s", len(dismissed), wasWere(len(dismissed)), DismissedList(dismissed))
+		list := setAsideList(dismissed, func(f Finding) string {
+			return dismissedNote(f) + belowMinNote(f, minSeverity)
+		})
+		fmt.Fprintf(&b, "%d %s dismissed on this pull request:\n\n%s", len(dismissed), wasWere(len(dismissed)), list)
 	}
+
+	if len(lowered) > 0 {
+		fmt.Fprintf(&b, "%d %s lowered below %s severity and left out:\n\n%s", len(lowered), wasWere(len(lowered)), minSeverity, setAsideList(lowered, nil))
+	}
+
 	return b.String()
+}
+
+func belowMinNote(f Finding, minSeverity Severity) string {
+	if f.Severity.AtLeast(minSeverity) {
+		return ""
+	}
+
+	return fmt.Sprintf("; also left out below %s severity", minSeverity)
 }
 
 // oneLine joins s onto one line, so it fits in a list item or a quote.

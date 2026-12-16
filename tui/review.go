@@ -167,8 +167,16 @@ type checkDoneMsg struct {
 	checked, unchecked int
 	// err is set if the check failed; the review is then left unchecked.
 	err error
+	// reviseErr is set if the intro and verdict rewrite after the check
+	// failed; the check itself succeeded, so the findings are still redrawn
+	// and the original intro and verdict are kept.
+	reviseErr error
 	// usage is the check call's token usage, or nil.
 	usage *llm.Usage
+	// reviseUsage is the token usage of the intro and verdict rewrite
+	// after the check, or nil if it made no call: a call of its own, so it
+	// is priced on its own.
+	reviseUsage *llm.Usage
 }
 
 type reviewModel struct {
@@ -398,7 +406,11 @@ func (m reviewModel) Update(msg tea.Msg) (reviewModel, tea.Cmd) {
 				m.loader.StopMessages()
 				m.checking = true
 				m.setCheckingStatusLine()
-				return m, runCheckCmd(*m.check, m.checkTimeout, m.run, events)
+				// The rewrite counts the secrets the review shows among
+				// the findings that remain; the check never sees them.
+				r := *m.check
+				r.ExtraFindings = m.secrets
+				return m, runCheckCmd(r, m.checkTimeout, m.run, events, m.minSeverity)
 			}
 		}
 		m.loader.Stop()
@@ -417,12 +429,14 @@ func (m reviewModel) Update(msg tea.Msg) (reviewModel, tea.Cmd) {
 		} else {
 			// Shown again from the checked events, each finding where it
 			// streamed: set-aside ones get a note under their heading, and
-			// kept ones show the check's changes to them.
+			// kept ones show the check's changes to them. Findings the check
+			// lowered below minSeverity are left out.
 			// The secrets go first again; the check had nothing to doubt in
 			// them, and checkSummary counts only the model's findings.
-			events := append(slices.Clone(m.secrets), msg.events...)
+			checked, lowered := findings.DropBelow(msg.events, m.minSeverity)
+			events := append(slices.Clone(m.secrets), checked...)
 			m.response = m.withTruncatedNote(m.withDiffNote(strings.TrimRight(utils.NormaliseCodeFences(findings.MarkedMarkdown(events)), "\n") + "\n\n"))
-			m.checkSummary = checkSummary(msg.events, msg.checked, msg.unchecked)
+			m.checkSummary = checkSummary(msg.events, msg.checked, msg.unchecked, lowered, m.minSeverity, msg.reviseErr)
 		}
 		m.setDoneStatusLine()
 		if !m.showPrompt {
@@ -694,8 +708,10 @@ func (m *reviewModel) awaitsCheck(msg checkDoneMsg) bool {
 }
 
 // runCheckCmd runs Bark's check on the findings of review number run,
-// giving up after timeout.
-func runCheckCmd(r check.Review, timeout time.Duration, run int, events []findings.Event) tea.Cmd {
+// giving up after timeout. When the check doubts findings or lowers them
+// below minSeverity, it also rewrites the intro and verdict with a timeout
+// of its own; if the rewrite fails, the original intro and verdict stay.
+func runCheckCmd(r check.Review, timeout time.Duration, run int, events []findings.Event, minSeverity findings.Severity) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
@@ -703,17 +719,51 @@ func runCheckCmd(r check.Review, timeout time.Duration, run int, events []findin
 		if err != nil {
 			return checkDoneMsg{run: run, usage: res.Usage, err: err}
 		}
-		return checkDoneMsg{run: run, usage: res.Usage, events: res.Events, checked: res.Checked, unchecked: res.Unchecked}
+
+		reviseCtx, reviseCancel := context.WithTimeout(context.Background(), timeout)
+		defer reviseCancel()
+		// A failed rewrite keeps the original intro and verdict.
+		rev, reviseErr := r.Revise(reviseCtx, res.Events, minSeverity)
+
+		return checkDoneMsg{
+			run:         run,
+			usage:       res.Usage,
+			reviseUsage: rev.Usage,
+			events:      rev.Events,
+			checked:     res.Checked,
+			unchecked:   res.Unchecked,
+			reviseErr:   reviseErr,
+		}
 	}
 }
 
 // checkSummary sums up in a line how many of the checked findings Bark's
-// check kept, and how many it gave no verdict on, or "" if it checked none.
-func checkSummary(events []findings.Event, checked, unchecked int) string {
+// check kept, how many it gave no verdict on, how many were left out below
+// minSeverity, and whether the intro and verdict rewrite failed, or "" if
+// nothing applies.
+func checkSummary(events []findings.Event, checked, unchecked, lowered int, minSeverity findings.Severity, reviseErr error) string {
 	s := keptSummary(events, checked)
 	if s != "" && unchecked > 0 {
 		s += "; " + strconv.Itoa(unchecked) + " unchecked"
 	}
+
+	if lowered > 0 {
+		note := strconv.Itoa(lowered) + " left out below " + string(minSeverity) + " severity"
+		if s == "" {
+			s = note
+		} else {
+			s += "; " + note
+		}
+	}
+
+	if reviseErr != nil {
+		const note = "rewrite failed; keeping the original intro and verdict"
+		if s == "" {
+			return note
+		}
+		s += "; " + note
+	}
+
 	return s
 }
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -16,6 +17,7 @@ import (
 	"github.com/ionut-t/bark/v2/internal/findings"
 	"github.com/ionut-t/bark/v2/internal/git"
 	"github.com/ionut-t/bark/v2/internal/llm"
+	"github.com/ionut-t/bark/v2/internal/redact"
 	"github.com/ionut-t/bark/v2/internal/reviewers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -193,6 +195,331 @@ func TestReviewStructuredCheckKeepsAll(t *testing.T) {
 
 	assert.Equal(t, strings.TrimRight(streamed, "\n"), strings.TrimRight(m.response, "\n"))
 	assert.Equal(t, "Bark's check kept the finding", m.checkSummary)
+}
+
+// seqCheckLLM answers each Generate call with the next of outputs (or errs)
+// and usages after the matching delay, and records the prompts it received.
+type seqCheckLLM struct {
+	calls   *int
+	delays  []time.Duration
+	outputs []string
+	errs    []error
+	usages  []*llm.Usage
+	prompts *[]string
+}
+
+func (s seqCheckLLM) Stream(context.Context, string, string) (<-chan llm.Response, <-chan error) {
+	panic("the check doesn't stream")
+}
+
+func (s seqCheckLLM) Generate(ctx context.Context, _, prompt string) (llm.Response, error) {
+	i := *s.calls
+	*s.calls++
+	if s.prompts != nil {
+		*s.prompts = append(*s.prompts, prompt)
+	}
+
+	if i < len(s.delays) && s.delays[i] > 0 {
+		select {
+		case <-time.After(s.delays[i]):
+		case <-ctx.Done():
+			return llm.Response{}, ctx.Err()
+		}
+	}
+
+	var usage *llm.Usage
+	if i < len(s.usages) {
+		usage = s.usages[i]
+	}
+
+	if i < len(s.errs) && s.errs[i] != nil {
+		return llm.Response{Usage: usage}, s.errs[i]
+	}
+
+	return llm.Response{Content: s.outputs[i], Usage: usage}, nil
+}
+
+// The verdict rewrite after the check is a model call of its own, so its
+// usage comes back apart from the check's, to be counted and priced on its
+// own.
+func TestRunCheckCmdReportsTheRewriteUsage(t *testing.T) {
+	t.Parallel()
+
+	events := []findings.Event{
+		{Intro: "Flawed."},
+		{Finding: &findings.Finding{File: "a.go", Line: 2, Severity: findings.High, Title: "Nil map", Body: "b"}},
+		{Verdict: "Fix the map."},
+	}
+
+	calls := 0
+	r := check.Review{
+		Diff:    checkDiff,
+		Persona: "You are Spock.",
+		Client: seqCheckLLM{
+			calls: &calls,
+			outputs: []string{
+				`{"id":1,"verdict":"drop","reason":"m is never nil."}`,
+				`{"type":"verdict","text":"Proceed."}`,
+			},
+			usages: []*llm.Usage{
+				{InputTokens: 30_000, OutputTokens: 500},
+				{InputTokens: 800, OutputTokens: 40},
+			},
+		},
+	}
+
+	msg, ok := runCheckCmd(r, time.Minute, 1, events, "")().(checkDoneMsg)
+	require.True(t, ok)
+	require.NoError(t, msg.err)
+	assert.Equal(t, 2, calls, "the check and the rewrite")
+	assert.Equal(t, &llm.Usage{InputTokens: 30_000, OutputTokens: 500}, msg.usage)
+	assert.Equal(t, &llm.Usage{InputTokens: 800, OutputTokens: 40}, msg.reviseUsage)
+}
+
+// A finding the check lowers below min_severity is left out when the
+// checked review is redrawn.
+func TestReviewStructuredCheckLowersBelowMinSeverity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("one lowered, one kept", func(t *testing.T) {
+		t.Parallel()
+
+		m := newReviewModel(reviewers.Reviewer{Name: "Spock"}, "system", "prompt", 80, 40, nil)
+		m.setStructured(true)
+		m.minSeverity = findings.High
+		_ = m.startReview(context.Background())
+		m.setCheck(time.Minute, check.Review{Diff: checkDiff, Client: checkLLM{output: `{"id":1,"verdict":"keep","severity":"low","evidence":"counts := make(map[string]int)"}` + "\n" +
+			`{"id":2,"verdict":"keep","severity":"high","evidence":"counts := make(map[string]int)"}`}})
+
+		m, _ = m.Update(streamChunkMsg{content: `{"file":"a.go","line":1,"severity":"medium","title":"Style nit","body":"nit"}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"file":"a.go","line":2,"severity":"high","title":"Nil map","body":"b"}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"file":"b.go","line":5,"severity":"high","title":"SQL injection","body":"s"}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"verdict","text":"Fix them."}`})
+		m, cmd := m.Update(streamCompleteMsg{})
+		require.NotNil(t, cmd)
+
+		m, _ = m.Update(cmd())
+
+		assert.False(t, m.checking)
+		assert.Equal(t, "### [HIGH] SQL injection\n\n`b.go:5`\n\ns\n\n## Verdict\n\nFix them.\n\n", m.response)
+		assert.Equal(t, strings.TrimRight(m.response, "\n"), strings.TrimRight(m.editor.GetCurrentContent(), "\n"))
+		assert.NotContains(t, m.response, "Nil map")
+		assert.NotContains(t, m.response, "Style nit")
+		assert.Equal(t, "Bark's check kept all 2 findings; 1 left out below high severity", m.checkSummary)
+	})
+
+	t.Run("all lowered below min_severity rewrites verdict", func(t *testing.T) {
+		t.Parallel()
+
+		calls := 0
+		var prompts []string
+		m := newReviewModel(reviewers.Reviewer{Name: "Spock", Prompt: "You are Spock."}, "system", "prompt", 80, 40, nil)
+		m.setStructured(true)
+		m.minSeverity = findings.High
+		_ = m.startReview(context.Background())
+		m.setCheck(time.Minute, check.Review{
+			Diff:    checkDiff,
+			Persona: "You are Spock.",
+			Client: seqCheckLLM{
+				calls:   &calls,
+				prompts: &prompts,
+				outputs: []string{
+					`{"id":1,"verdict":"keep","severity":"low","evidence":"counts := make(map[string]int)"}`,
+					`{"type":"intro","text":"Logical enough."}` + "\n" + `{"type":"verdict","text":"Nothing severe remains."}`,
+				},
+			},
+		})
+
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"intro","text":"A grave flaw."}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"file":"a.go","line":2,"severity":"high","title":"Nil map","body":"b"}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"verdict","text":"Fix it."}`})
+		m, cmd := m.Update(streamCompleteMsg{})
+		require.NotNil(t, cmd)
+		assert.True(t, m.checking, "spinner stays active while checking and rewriting")
+
+		m, _ = m.Update(cmd())
+
+		assert.False(t, m.checking)
+		assert.Equal(t, 2, calls, "check and verdict rewrite")
+		require.Len(t, prompts, 2)
+		assert.Contains(t, prompts[1], "## Findings that remain\n\nNone.\n")
+		assert.NotContains(t, prompts[1], "Nil map")
+		assert.Equal(t, "Logical enough.\n\n## Verdict\n\nNothing severe remains.\n\n", m.response)
+		assert.Equal(t, strings.TrimRight(m.response, "\n"), strings.TrimRight(m.editor.GetCurrentContent(), "\n"))
+		assert.Equal(t, "Bark's check kept the finding; 1 left out below high severity", m.checkSummary)
+	})
+}
+
+// After the check doubts a finding, the TUI rewrites the intro and verdict in
+// the reviewer's voice; the rewrite gets its own timeout, and on failure the
+// original intro and verdict stay.
+func TestReviewStructuredCheckRevisesVerdict(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rewrites on doubted finding with its own timeout", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			calls := 0
+			m := newReviewModel(reviewers.Reviewer{Name: "Spock", Prompt: "You are Spock."}, "system", "prompt", 80, 40, nil)
+			m.setStructured(true)
+			_ = m.startReview(context.Background())
+			m.setCheck(4*time.Minute, check.Review{
+				Diff:    checkDiff,
+				Persona: "You are Spock.",
+				Client: seqCheckLLM{
+					calls:  &calls,
+					delays: []time.Duration{3 * time.Minute, 2 * time.Minute},
+					outputs: []string{
+						`{"id":1,"verdict":"drop","reason":"m is never nil."}`,
+						`{"type":"intro","text":"Acceptable."}` + "\n" + `{"type":"verdict","text":"Proceed."}`,
+					},
+				},
+			})
+
+			m, _ = m.Update(streamChunkMsg{content: `{"type":"intro","text":"Flawed."}` + "\n"})
+			m, _ = m.Update(streamChunkMsg{content: `{"file":"a.go","line":2,"severity":"high","title":"Nil map","body":"b"}` + "\n"})
+			m, _ = m.Update(streamChunkMsg{content: `{"type":"verdict","text":"Fix the map."}`})
+			m, cmd := m.Update(streamCompleteMsg{})
+			require.NotNil(t, cmd)
+
+			m, _ = m.Update(cmd())
+
+			assert.Equal(t, 2, calls, "the check and the rewrite")
+			assert.Contains(t, m.response, "Acceptable.\n\n")
+			assert.Contains(t, m.response, "> **Doubted by Bark's check:** m is never nil.")
+			assert.Contains(t, m.response, "## Verdict\n\nProceed.\n\n")
+		})
+	})
+
+	t.Run("rewrite failure keeps original intro and verdict", func(t *testing.T) {
+		t.Parallel()
+
+		calls := 0
+		m := newReviewModel(reviewers.Reviewer{Name: "Spock", Prompt: "You are Spock."}, "system", "prompt", 80, 40, nil)
+		m.setStructured(true)
+		_ = m.startReview(context.Background())
+		m.setCheck(time.Minute, check.Review{
+			Diff:    checkDiff,
+			Persona: "You are Spock.",
+			Client: seqCheckLLM{
+				calls:   &calls,
+				outputs: []string{`{"id":1,"verdict":"drop","reason":"m is never nil."}`, ""},
+				errs:    []error{nil, errors.New("boom")},
+			},
+		})
+
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"intro","text":"Flawed."}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"file":"a.go","line":2,"severity":"high","title":"Nil map","body":"b"}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"verdict","text":"Fix the map."}`})
+		m, cmd := m.Update(streamCompleteMsg{})
+		require.NotNil(t, cmd)
+
+		m, _ = m.Update(cmd())
+
+		assert.Equal(t, 2, calls)
+		assert.Contains(t, m.response, "Flawed.\n\n")
+		assert.Contains(t, m.response, "> **Doubted by Bark's check:** m is never nil.")
+		assert.Contains(t, m.response, "## Verdict\n\nFix the map.\n\n")
+		assert.NotContains(t, m.response, "The check failed")
+		assert.Equal(t, "Bark's check kept 0 of 1 findings; rewrite failed; keeping the original intro and verdict", m.checkSummary)
+	})
+
+	t.Run("rewrite failure after lowering finding drops finding and notes original kept", func(t *testing.T) {
+		t.Parallel()
+
+		calls := 0
+		m := newReviewModel(reviewers.Reviewer{Name: "Spock", Prompt: "You are Spock."}, "system", "prompt", 80, 40, nil)
+		m.setStructured(true)
+		m.minSeverity = findings.High
+		_ = m.startReview(context.Background())
+		m.setCheck(time.Minute, check.Review{
+			Diff:    checkDiff,
+			Persona: "You are Spock.",
+			Client: seqCheckLLM{
+				calls:   &calls,
+				outputs: []string{`{"id":1,"verdict":"keep","severity":"low","evidence":"counts := make(map[string]int)"}`, ""},
+				errs:    []error{nil, errors.New("boom")},
+				usages: []*llm.Usage{
+					{InputTokens: 1000, OutputTokens: 50},
+					{InputTokens: 200, OutputTokens: 10},
+				},
+			},
+		})
+
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"intro","text":"A grave flaw."}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"file":"a.go","line":2,"severity":"high","title":"Nil map","body":"b"}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"verdict","text":"Fix the map."}`})
+		m, cmd := m.Update(streamCompleteMsg{})
+		require.NotNil(t, cmd)
+
+		msg := cmd()
+		checked, ok := msg.(checkDoneMsg)
+		require.True(t, ok)
+		assert.NoError(t, checked.err)
+		assert.ErrorContains(t, checked.reviseErr, "boom")
+		assert.Equal(t, &llm.Usage{InputTokens: 200, OutputTokens: 10}, checked.reviseUsage)
+
+		m, _ = m.Update(msg)
+
+		assert.Equal(t, 2, calls)
+		assert.NotContains(t, m.response, "Nil map", "check succeeded so the lowered finding is still dropped")
+		assert.Contains(t, m.response, "A grave flaw.\n\n")
+		assert.Contains(t, m.response, "## Verdict\n\nFix the map.\n\n")
+		assert.NotContains(t, m.response, "The check failed")
+		assert.Equal(t, "Bark's check kept the finding; 1 left out below high severity; rewrite failed; keeping the original intro and verdict", m.checkSummary)
+	})
+
+	t.Run("no rewrite when finding stays at or above min_severity", func(t *testing.T) {
+		t.Parallel()
+
+		calls := 0
+		m := newReviewModel(reviewers.Reviewer{Name: "Spock", Prompt: "You are Spock."}, "system", "prompt", 80, 40, nil)
+		m.setStructured(true)
+		m.minSeverity = findings.High
+		_ = m.startReview(context.Background())
+		m.setCheck(time.Minute, check.Review{
+			Diff:    checkDiff,
+			Persona: "You are Spock.",
+			Client: seqCheckLLM{
+				calls:   &calls,
+				outputs: []string{`{"id":1,"verdict":"keep","severity":"high","evidence":"counts := make(map[string]int)"}`},
+			},
+		})
+
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"intro","text":"Flawed."}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"file":"a.go","line":2,"severity":"critical","title":"Nil map","body":"b"}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"verdict","text":"Fix the map."}`})
+		m, cmd := m.Update(streamCompleteMsg{})
+		require.NotNil(t, cmd)
+
+		m, _ = m.Update(cmd())
+
+		assert.Equal(t, 1, calls, "check only; no rewrite call needed")
+		assert.Contains(t, m.response, "### [HIGH] Nil map")
+		assert.Contains(t, m.response, "## Verdict\n\nFix the map.\n\n")
+	})
+
+	t.Run("handleReviewDiffLoaded passes reviewer persona to check", func(t *testing.T) {
+		t.Parallel()
+
+		app := &Model{
+			config: config.New("", config.Data{
+				StructuredFindings: true,
+				CheckFindings:      true,
+			}),
+			width:  80,
+			height: 40,
+		}
+		app.selectedReviewer = &reviewers.Reviewer{Name: "Spock", Prompt: "You are Spock."}
+		_, _ = app.handleReviewDiffLoaded(reviewDiffLoadedMsg{
+			diff:       "+a\n",
+			reviewDiff: git.ReviewDiff{Diff: "+a\n"},
+		})
+
+		require.NotNil(t, app.review.check)
+		assert.Equal(t, "You are Spock.", app.review.check.Persona)
+	})
 }
 
 // A check that answers only some findings says how many it left unchecked.
@@ -429,6 +756,88 @@ func TestReviewStructuredReportsAddedSecrets(t *testing.T) {
 	assert.True(t, strings.HasPrefix(m.response, "### [CRITICAL · security] Hard-coded secret (aws-access-key-id)"), "still first after the check")
 	assert.Contains(t, m.response, "### [HIGH] Nil map")
 	assert.Equal(t, "Bark's check kept the finding", m.checkSummary, "the check only counts the model's findings")
+}
+
+// When the check lowers or doubts the model's findings while Bark also found
+// a secret, the rewrite prompt sees the secret as a remaining finding without
+// sending it to the check or duplicating it in the rendered review. Secrets
+// alone do not trigger a rewrite.
+func TestReviewStructuredCheckRevisesWithSecrets(t *testing.T) {
+	t.Parallel()
+
+	t.Run("lowered model finding with secret includes secret in rewrite prompt", func(t *testing.T) {
+		t.Parallel()
+
+		calls := 0
+		var prompts []string
+		m := newReviewModel(reviewers.Reviewer{Name: "Spock", Prompt: "You are Spock."}, "system", "prompt", 80, 40, nil)
+		m.setStructured(true)
+		m.minSeverity = findings.High
+		m.setSecrets(redact.Findings(secretDiff))
+		_ = m.startReview(context.Background())
+		m.setCheck(time.Minute, check.Review{
+			Diff:    checkDiff,
+			Persona: "You are Spock.",
+			Client: seqCheckLLM{
+				calls:   &calls,
+				prompts: &prompts,
+				outputs: []string{
+					`{"id":1,"verdict":"keep","severity":"low","evidence":"counts := make(map[string]int)"}`,
+					`{"type":"intro","text":"A secret remains."}` + "\n" + `{"type":"verdict","text":"Rotate the AWS key."}`,
+				},
+			},
+		})
+
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"intro","text":"Two grave flaws."}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"file":"a.go","line":2,"severity":"high","title":"Nil map","body":"b"}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"verdict","text":"Fix the map."}`})
+		m, cmd := m.Update(streamCompleteMsg{})
+		require.NotNil(t, cmd)
+
+		m, _ = m.Update(cmd())
+
+		require.Equal(t, 2, calls, "check and verdict rewrite")
+		require.Len(t, prompts, 2)
+		assert.NotContains(t, prompts[0], "Hard-coded secret", "secrets are not sent to the check")
+		assert.Contains(t, prompts[1], "## Findings that remain\n\n- [CRITICAL] Hard-coded secret (aws-access-key-id) (aws.go):")
+		assert.NotContains(t, prompts[1], "## Findings that remain\n\nNone.")
+		assert.NotContains(t, prompts[1], "Nil map")
+		assert.Equal(t, 1, strings.Count(m.response, "Hard-coded secret (aws-access-key-id)"), "secret is not duplicated in rendered review")
+		assert.Contains(t, m.response, "A secret remains.")
+		assert.Contains(t, m.response, "## Verdict\n\nRotate the AWS key.")
+		assert.NotContains(t, m.response, "Nil map")
+	})
+
+	t.Run("secrets alone do not trigger a rewrite", func(t *testing.T) {
+		t.Parallel()
+
+		calls := 0
+		m := newReviewModel(reviewers.Reviewer{Name: "Spock", Prompt: "You are Spock."}, "system", "prompt", 80, 40, nil)
+		m.setStructured(true)
+		m.minSeverity = findings.High
+		m.setSecrets(redact.Findings(secretDiff))
+		_ = m.startReview(context.Background())
+		m.setCheck(time.Minute, check.Review{
+			Diff:    checkDiff,
+			Persona: "You are Spock.",
+			Client: seqCheckLLM{
+				calls:   &calls,
+				outputs: []string{`{"id":1,"verdict":"keep","severity":"high","evidence":"counts := make(map[string]int)"}`},
+			},
+		})
+
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"intro","text":"Flawed."}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"file":"a.go","line":2,"severity":"high","title":"Nil map","body":"b"}` + "\n"})
+		m, _ = m.Update(streamChunkMsg{content: `{"type":"verdict","text":"Fix the map."}`})
+		m, cmd := m.Update(streamCompleteMsg{})
+		require.NotNil(t, cmd)
+
+		m, _ = m.Update(cmd())
+
+		assert.Equal(t, 1, calls, "check only; secrets alone must not trigger a rewrite")
+		assert.Equal(t, 1, strings.Count(m.response, "Hard-coded secret (aws-access-key-id)"))
+		assert.Contains(t, m.response, "## Verdict\n\nFix the map.")
+	})
 }
 
 // streamCtxLLM records the context passed to Stream.

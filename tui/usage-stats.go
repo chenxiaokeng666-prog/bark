@@ -19,6 +19,9 @@ type usageStats struct {
 	duration time.Duration
 	// check is the usage of the check that followed a review, or nil.
 	check *llm.Usage
+	// rewrite is the usage of the intro and verdict rewrite after the check,
+	// or nil if no rewrite call was made.
+	rewrite *llm.Usage
 	// pricing, if not nil, adds the calls' cost.
 	pricing *prices.Pricing
 }
@@ -76,11 +79,18 @@ func renderUsageStats(stats *usageStats, s styles.Styles) string {
 		row("Total:", formatTokens(stats.usage.TotalTokens)+" tokens"),
 		row("Duration:", formatDuration(d)),
 	)
-	if c := stats.check; c != nil {
-		rows = append(rows, row("Check:", formatTokens(c.InputTokens)+" input, "+formatTokens(c.OutputTokens)+" output tokens"))
+	if stats.check != nil {
+		rows = append(rows, row("Check:", formatTokens(stats.check.InputTokens)+" input, "+formatTokens(stats.check.OutputTokens)+" output tokens"))
+	}
+	if stats.rewrite != nil {
+		rows = append(rows, row("Rewrite:", formatTokens(stats.rewrite.InputTokens)+" input, "+formatTokens(stats.rewrite.OutputTokens)+" output tokens"))
 	}
 	if p := stats.pricing; p != nil {
-		rows = append(rows, row("Cost:", costSummary(stats, p)))
+		total, parts := costSummary(stats, p)
+		rows = append(rows, row("Cost:", total))
+		if parts != "" {
+			rows = append(rows, row("Breakdown:", parts))
+		}
 	}
 	rows = append(rows, "", s.Subtext0.Render("esc/ctrl+t to close"))
 	content := lipgloss.JoinVertical(lipgloss.Left, rows...)
@@ -92,16 +102,35 @@ func renderUsageStats(stats *usageStats, s styles.Styles) string {
 		Render(content)
 }
 
-// costSummary is the cost of the call, or of a review and its check with
-// each part.
-func costSummary(stats *usageStats, p *prices.Pricing) string {
+// costSummary is the cost of the calls, with the date of the prices, and
+// what each part cost: the review, its check and any verdict rewrite; ""
+// for a review alone. Two rows, so the panel stays narrow enough for an
+// 80-column terminal.
+func costSummary(stats *usageStats, p *prices.Pricing) (total, parts string) {
 	from := " (prices from " + p.Date + ")"
 	review := p.Cost(stats.usage)
-	if stats.check == nil {
-		return prices.FormatUSD(review) + from
+	if stats.check == nil && stats.rewrite == nil {
+		return prices.FormatUSD(review) + from, ""
 	}
-	check := p.Cost(*stats.check)
-	return prices.FormatUSD(review+check) + ": review " + prices.FormatUSD(review) + ", check " + prices.FormatUSD(check) + from
+
+	// Each call on its own: a long-context tier depends on one call's
+	// prompt.
+	usd := review
+	items := []string{"review " + prices.FormatUSD(review)}
+
+	if stats.check != nil {
+		c := p.Cost(*stats.check)
+		usd += c
+		items = append(items, "check "+prices.FormatUSD(c))
+	}
+
+	if stats.rewrite != nil {
+		r := p.Cost(*stats.rewrite)
+		usd += r
+		items = append(items, "verdict rewrite "+prices.FormatUSD(r))
+	}
+
+	return prices.FormatUSD(usd) + from, strings.Join(items, ", ")
 }
 
 func formatTokens(n int64) string {

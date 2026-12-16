@@ -299,13 +299,22 @@ func (m *Model) recordUsage(usage llm.Usage, duration time.Duration) {
 }
 
 // recordCheckUsage adds the usage of the check that followed the last
-// review to its stats, unless the check is for a review that was restarted.
+// review to its stats, and of the intro and verdict rewrite after it,
+// unless the check is for a review that was restarted.
 func (m *Model) recordCheckUsage(msg checkDoneMsg) {
-	if msg.usage == nil || m.lastUsage == nil || !m.review.awaitsCheck(msg) {
+	if m.lastUsage == nil || !m.review.awaitsCheck(msg) {
 		return
 	}
-	u := *msg.usage
-	m.lastUsage.check = &u
+
+	if msg.usage != nil {
+		u := *msg.usage
+		m.lastUsage.check = &u
+	}
+
+	if msg.reviseUsage != nil {
+		u := *msg.reviseUsage
+		m.lastUsage.rewrite = &u
+	}
 }
 
 func (m Model) Init() tea.Cmd {
@@ -1043,6 +1052,7 @@ func (m *Model) handleReviewDiffLoaded(msg reviewDiffLoadedMsg) (tea.Model, tea.
 			ReviewPrompt:  reviewPrompt,
 			ReviewCode:    msg.enclosingContext.Code,
 			ReviewRelated: msg.enclosingContext.Related,
+			Persona:       m.selectedReviewer.Prompt,
 			HouseRules:    msg.houseRules.Text,
 			Instructions:  msg.instruction,
 			LogDir:        m.paths.State,
