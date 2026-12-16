@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ionut-t/bark/v2/internal/execx/execxtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -258,4 +259,13 @@ func TestNewRunsGHFromPath(t *testing.T) {
 	assert.Equal(t, "abc", ref.HeadSHA)
 	assert.Equal(t, 7, ref.Number)
 	assert.Equal(t, Repo{Owner: "o", Name: "r"}, ref.Repo)
+}
+
+// Cancellation returns promptly even when gh leaves a process behind that
+// keeps its output open.
+func TestRunGH_ReturnsSoonAfterCancel(t *testing.T) {
+	execxtest.AssertReturnsSoonAfterCancel(t, "gh", func(ctx context.Context) error {
+		_, err := runGH(ctx, nil, "pr", "view")
+		return err
+	})
 }
