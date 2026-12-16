@@ -843,6 +843,28 @@ func TestSystem_InstructedFindingsArentPreferences(t *testing.T) {
 	assert.Contains(t, System(), "reports something the review instructions ask to flag")
 }
 
+// Data the code records wrongly (a metric tagged two ways, an analytics
+// event counted before the gate that rejects the request) is a wrong
+// result for the people who read it, not a preference, and needn't wait
+// for a dashboard that reads it to be shown.
+func TestSystem_WrongRecordedDataIsADefect(t *testing.T) {
+	t.Parallel()
+
+	system := System()
+
+	assert.Contains(t, system, "misleads the user or the people who read its metrics, analytics or logs")
+	assert.Contains(t, system, "Data the code records wrongly")
+	assert.Contains(t, system, "Don't require the dashboard, query or alert that reads it to be shown")
+}
+
+// A count of attempts is right to include requests the code then rejects:
+// only data not meant to count attempts is recorded wrongly that way.
+func TestSystem_AttemptCountsArentWrongData(t *testing.T) {
+	t.Parallel()
+
+	assert.Contains(t, System(), "unless its name or use shows it counts attempts")
+}
+
 func TestReviewRunSendsInstructions(t *testing.T) {
 	t.Parallel()
 
