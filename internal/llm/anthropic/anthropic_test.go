@@ -21,6 +21,7 @@ import (
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
+	"github.com/ionut-t/bark/v2/internal/llm"
 	"github.com/ionut-t/bark/v2/internal/llm/llmtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,6 +47,36 @@ func TestNew(t *testing.T) {
 	require.NotNil(t, c)
 	assert.Equal(t, "some-model", c.model)
 	assert.Equal(t, "high", c.effort)
+}
+
+func TestNewUsesKeepAliveTransport(t *testing.T) {
+	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
+
+	a := New("claude-test", "fake-key", "")
+	require.NotNil(t, a.httpClient)
+
+	tr, ok := a.httpClient.Transport.(*http.Transport)
+	require.True(t, ok, "expected *http.Transport, got %T", a.httpClient.Transport)
+	require.NotNil(t, tr.HTTP2)
+	assert.Equal(t, llm.KeepAlivePing, tr.HTTP2.SendPingTimeout)
+
+	// Prove the SDK client sends the message request itself through
+	// a.httpClient, not only the model lookup Generate makes first.
+	var requests []string
+	a.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		requests = append(requests, r.Method+" "+r.URL.Path)
+
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"invalid_request_error","message":"stop"}}`)),
+			Request:    r,
+		}, nil
+	})
+
+	_, err := a.Generate(t.Context(), "", "prompt")
+	require.Error(t, err)
+	assert.Contains(t, requests, "POST /v1/messages")
 }
 
 // Every call has room for the thinking a long review takes: at 16,000
