@@ -622,6 +622,313 @@ func TestReviewDiff_NewSideFile(t *testing.T) {
 	})
 }
 
+func TestReviewDiff_PinnedToCommit(t *testing.T) {
+	lockSpecs := []string{":(top,glob)**/yarn.lock"}
+	panicPick := func(string) bool { panic("git diffs these") }
+
+	t.Run("branch", func(t *testing.T) {
+		dir := newDivergedRepo(t)
+		commitFile(t, dir, "base.txt", "feature base\n")
+		commitFile(t, dir, "yarn.lock", "pkg 1.0\n")
+
+		r, err := GetReviewDiff(t.Context(), BranchDiff("main"))
+		require.NoError(t, err)
+		assert.True(t, IsCommitSHA(r.source))
+
+		runGit(t, dir, "checkout", "main")
+		commitFile(t, dir, "main-later.txt", "later on main\n")
+		// Git before 2.40 reads attributes from the working tree, so the
+		// pinned reads can't ignore these there.
+		if attrSourceOK() {
+			commitFile(t, dir, ".gitattributes", "yarn.lock -diff\nfeature.txt binary\n")
+		}
+
+		content, err := r.NewSideFile(t.Context(), "feature.txt")
+		require.NoError(t, err)
+		assert.Equal(t, "feature\n", string(content))
+
+		content, err = r.NewSideFile(t.Context(), "base.txt")
+		require.NoError(t, err)
+		assert.Equal(t, "feature base\n", string(content))
+
+		content, err = r.RepoFile(t.Context(), "base.txt")
+		require.NoError(t, err)
+		assert.Equal(t, "feature base\n", string(content))
+
+		got, err := r.Grep(t.Context(), "feature", "*.txt")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"base.txt", "feature.txt"}, got)
+
+		listed, err := r.ListFiles(t.Context(), "*.txt")
+		require.NoError(t, err)
+		assert.Contains(t, listed, "feature.txt")
+
+		got, err = r.Grep(t.Context(), "later", "*.txt")
+		require.NoError(t, err)
+		assert.Empty(t, got)
+
+		pathsDiff, ok := r.PathsDiff(t.Context(), lockSpecs, panicPick)
+		assert.True(t, ok)
+		assert.Contains(t, pathsDiff, "+pkg 1.0")
+
+		runGit(t, dir, "reset", "--hard", "feature")
+		pathsDiff, ok = r.PathsDiff(t.Context(), lockSpecs, panicPick)
+		assert.True(t, ok)
+		assert.Contains(t, pathsDiff, "+pkg 1.0")
+	})
+
+	t.Run("commit with relative ref", func(t *testing.T) {
+		dir := newDivergedRepo(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("second\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "yarn.lock"), []byte("pkg 2.0\n"), 0o644))
+		runGit(t, dir, "add", "feature.txt", "yarn.lock")
+		runGit(t, dir, "commit", "-m", "second with lockfile")
+		commitFile(t, dir, "feature.txt", "third\n")
+
+		r, err := GetReviewDiff(t.Context(), CommitDiff("HEAD~1"))
+		require.NoError(t, err)
+		assert.True(t, IsCommitSHA(r.source))
+
+		runGit(t, dir, "checkout", "main")
+		// Git before 2.40 reads attributes from the working tree, so the
+		// pinned reads can't ignore these there.
+		if attrSourceOK() {
+			commitFile(t, dir, ".gitattributes", "yarn.lock -diff\nfeature.txt binary\n")
+		}
+
+		content, err := r.NewSideFile(t.Context(), "feature.txt")
+		require.NoError(t, err)
+		assert.Equal(t, "second\n", string(content))
+
+		content, err = r.RepoFile(t.Context(), "feature.txt")
+		require.NoError(t, err)
+		assert.Equal(t, "second\n", string(content))
+
+		_, err = r.NewSideFile(t.Context(), "main-only.txt")
+		require.ErrorIs(t, err, fs.ErrNotExist)
+
+		got, err := r.Grep(t.Context(), "second", "*.txt")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"feature.txt"}, got)
+
+		listed, err := r.ListFiles(t.Context(), "*.txt")
+		require.NoError(t, err)
+		assert.Contains(t, listed, "feature.txt")
+
+		got, err = r.Grep(t.Context(), "third", "*.txt")
+		require.NoError(t, err)
+		assert.Empty(t, got)
+
+		got, err = r.Grep(t.Context(), "added", "*.txt")
+		require.NoError(t, err)
+		assert.Empty(t, got)
+
+		pathsDiff, ok := r.PathsDiff(t.Context(), lockSpecs, panicPick)
+		assert.True(t, ok)
+		assert.Contains(t, pathsDiff, "+pkg 2.0")
+	})
+
+	t.Run("commit with branch name", func(t *testing.T) {
+		dir := newDivergedRepo(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "feature.txt"), []byte("v1\n"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "yarn.lock"), []byte("pkg 1.0\n"), 0o644))
+		runGit(t, dir, "add", "feature.txt", "yarn.lock")
+		runGit(t, dir, "commit", "-m", "v1 with lockfile")
+
+		r, err := GetReviewDiff(t.Context(), CommitDiff("feature"))
+		require.NoError(t, err)
+		assert.True(t, IsCommitSHA(r.source))
+
+		commitFile(t, dir, "feature.txt", "v2\n")
+
+		content, err := r.NewSideFile(t.Context(), "feature.txt")
+		require.NoError(t, err)
+		assert.Equal(t, "v1\n", string(content))
+
+		content, err = r.RepoFile(t.Context(), "feature.txt")
+		require.NoError(t, err)
+		assert.Equal(t, "v1\n", string(content))
+
+		got, err := r.Grep(t.Context(), "v1", "*.txt")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"feature.txt"}, got)
+
+		got, err = r.Grep(t.Context(), "v2", "*.txt")
+		require.NoError(t, err)
+		assert.Empty(t, got)
+
+		pathsDiff, ok := r.PathsDiff(t.Context(), lockSpecs, panicPick)
+		assert.True(t, ok)
+		assert.Contains(t, pathsDiff, "+pkg 1.0")
+	})
+
+	t.Run("commit with annotated tag", func(t *testing.T) {
+		dir := newDivergedRepo(t)
+		runGit(t, dir, "tag", "-a", "v1", "-m", "release")
+
+		r, err := GetReviewDiff(t.Context(), CommitDiff("v1"))
+		require.NoError(t, err)
+		assert.Equal(t, revParse(t, dir, "HEAD"), r.source)
+
+		runGit(t, dir, "tag", "-d", "v1")
+
+		content, err := r.NewSideFile(t.Context(), "feature.txt")
+		require.NoError(t, err)
+		assert.Equal(t, "feature\n", string(content))
+	})
+
+	t.Run("commit rejects non-commit", func(t *testing.T) {
+		newDivergedRepo(t)
+
+		_, err := GetReviewDiff(t.Context(), CommitDiff("HEAD^{tree}"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not a commit")
+
+		_, err = GetReviewDiff(t.Context(), CommitDiff("no-such-commit"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not a commit")
+
+		_, err = GetReviewDiff(t.Context(), CommitDiff("^HEAD"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not a commit")
+
+		_, err = GetReviewDiff(t.Context(), BranchDiff("^main"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not a commit")
+	})
+
+	t.Run("commit diff reads attributes from the commit", func(t *testing.T) {
+		if !attrSourceOK() {
+			t.Skip("git before 2.40 has no --attr-source")
+		}
+
+		dir := newDivergedRepo(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("feature.txt -diff\n"), 0o644))
+
+		r, err := GetReviewDiff(t.Context(), CommitDiff("HEAD"))
+		require.NoError(t, err)
+		assert.Contains(t, r.Diff, "+feature")
+		assert.Contains(t, r.Stat, "feature.txt")
+		assert.NotContains(t, r.Stat, "Bin")
+	})
+
+	t.Run("branch diff reads attributes from the commit", func(t *testing.T) {
+		if !attrSourceOK() {
+			t.Skip("git before 2.40 has no --attr-source")
+		}
+
+		dir := newDivergedRepo(t)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("feature.txt -diff\n"), 0o644))
+
+		r, err := GetReviewDiff(t.Context(), BranchDiff("main"))
+		require.NoError(t, err)
+		assert.Contains(t, r.Diff, "+feature")
+		assert.Contains(t, r.Stat, "feature.txt")
+		assert.NotContains(t, r.Stat, "Bin")
+	})
+}
+
+func TestWithAttrSource(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, []string{"diff", "a"}, withAttrSource(false, "HEAD", "diff", "a"))
+	assert.Equal(t, []string{"--attr-source=HEAD", "diff", "a"}, withAttrSource(true, "HEAD", "diff", "a"))
+	assert.Equal(t, []string{"diff", "a"}, withAttrSource(true, "", "diff", "a"))
+}
+
+func TestResolveBranchEndpoints(t *testing.T) {
+	shaA := strings.Repeat("a", 40)
+	shaB := strings.Repeat("b", 40)
+	parentA := strings.Repeat("1", 40)
+	parentB := strings.Repeat("2", 40)
+
+	t.Run("stable HEAD succeeds on first attempt", func(t *testing.T) {
+		calls := 0
+		resolve := func(_ context.Context, rev string) (string, error) {
+			calls++
+			switch rev {
+			case "HEAD":
+				return shaA, nil
+			case "HEAD~1":
+				return parentA, nil
+			default:
+				return "", errors.New("unexpected rev")
+			}
+		}
+
+		base, head, err := resolveBranchEndpointsWith(t.Context(), "HEAD~1", resolve)
+		require.NoError(t, err)
+		assert.Equal(t, parentA, base)
+		assert.Equal(t, shaA, head)
+		assert.Equal(t, 3, calls)
+	})
+
+	t.Run("retries when HEAD moves once during base resolution", func(t *testing.T) {
+		headCalls := 0
+		resolve := func(_ context.Context, rev string) (string, error) {
+			switch rev {
+			case "HEAD":
+				headCalls++
+				if headCalls == 1 {
+					return shaA, nil
+				}
+				return shaB, nil
+			case "HEAD~1":
+				if headCalls == 1 {
+					return parentA, nil
+				}
+				return parentB, nil
+			default:
+				return "", errors.New("unexpected rev")
+			}
+		}
+
+		base, head, err := resolveBranchEndpointsWith(t.Context(), "HEAD~1", resolve)
+		require.NoError(t, err)
+		assert.Equal(t, parentB, base)
+		assert.Equal(t, shaB, head)
+		assert.Equal(t, 4, headCalls)
+	})
+
+	t.Run("fails when HEAD keeps moving", func(t *testing.T) {
+		headCalls := 0
+		resolve := func(_ context.Context, rev string) (string, error) {
+			switch rev {
+			case "HEAD":
+				headCalls++
+				if headCalls%2 == 1 {
+					return shaA, nil
+				}
+				return shaB, nil
+			case "HEAD~1":
+				return parentA, nil
+			default:
+				return "", errors.New("unexpected rev")
+			}
+		}
+
+		_, _, err := resolveBranchEndpointsWith(t.Context(), "HEAD~1", resolve)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "HEAD moved")
+	})
+
+	t.Run("invalid baseRev returns immediately without retrying", func(t *testing.T) {
+		calls := 0
+		resolve := func(_ context.Context, rev string) (string, error) {
+			calls++
+			if rev == "HEAD" {
+				return shaA, nil
+			}
+			return "", errors.New("no-such-branch is not a commit")
+		}
+
+		_, _, err := resolveBranchEndpointsWith(t.Context(), "no-such-branch", resolve)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no-such-branch is not a commit")
+		assert.Equal(t, 2, calls)
+	})
+}
+
 func TestReviewDiff_NewSideIsRemote(t *testing.T) {
 	dir := newDivergedRepo(t)
 	localSHA := revParse(t, dir, "feature")

@@ -114,26 +114,9 @@ func GetCommits(ctx context.Context, limit int) ([]Commit, error) {
 // tag gives the commit it points at. Any other failure, such as a
 // repository git can't read, keeps git's own message.
 func GetCommit(ctx context.Context, rev string) (*Commit, error) {
-	// rev is resolved as is first: a suffix would change a message search
-	// (:/text), which takes the rest of its argument.
-	object, err := verifyRev(ctx, "--end-of-options", rev)
-	if err == nil {
-		object, err = verifyRev(ctx, object+"^{commit}")
-		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 && ctx.Err() == nil {
-			// The object is there but isn't a commit as git reads it: a
-			// tree, say, or one whose content doesn't match its ID. Git's
-			// message says which.
-			if msg := strings.TrimSpace(string(exitErr.Stderr)); msg != "" {
-				return nil, fmt.Errorf("%s is not a commit: %s", rev, msg)
-			}
-			err = errNoSuchRev
-		}
-	}
-	if errors.Is(err, errNoSuchRev) {
-		return nil, fmt.Errorf("%s is not a commit", rev)
-	}
+	object, err := resolveCommit(ctx, rev)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get commit %s: %w", rev, err)
+		return nil, err
 	}
 
 	cmd := execx.CommandContext(ctx, "git", "show", "-s", "-z", commitFormat, object)
@@ -148,6 +131,77 @@ func GetCommit(ctx context.Context, rev string) (*Commit, error) {
 	}
 
 	return &commits[0], nil
+}
+
+// resolveCommit resolves rev to the full ID of the commit it names, failing
+// with "<rev> is not a commit" when it names none.
+func resolveCommit(ctx context.Context, rev string) (string, error) {
+	// rev is resolved as is first: a suffix would change a message search
+	// (:/text), which takes the rest of its argument.
+	object, err := verifyRev(ctx, "--end-of-options", rev)
+	// git rev-parse --verify accepts negated revisions such as ^HEAD,
+	// printing ^<oid>, and multi-line output such as HEAD^!; only a single
+	// object ID can name a commit.
+	if err == nil && !IsCommitSHA(object) {
+		err = errNoSuchRev
+	}
+	if err == nil {
+		object, err = verifyRev(ctx, object+"^{commit}")
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 && ctx.Err() == nil {
+			// The object is there but isn't a commit as git reads it: a
+			// tree, say, or one whose content doesn't match its ID. Git's
+			// message says which.
+			if msg := strings.TrimSpace(string(exitErr.Stderr)); msg != "" {
+				return "", fmt.Errorf("%s is not a commit: %s", rev, msg)
+			}
+			err = errNoSuchRev
+		}
+	}
+	if errors.Is(err, errNoSuchRev) {
+		return "", fmt.Errorf("%s is not a commit", rev)
+	}
+	if err != nil {
+		return "", fmt.Errorf("failed to get commit %s: %w", rev, err)
+	}
+	return object, nil
+}
+
+// resolveBranchEndpoints resolves baseRev and HEAD consistently so a
+// concurrent move of HEAD (when baseRev is HEAD-relative, e.g. HEAD~1) cannot
+// pair a base from one HEAD with a different HEAD.
+func resolveBranchEndpoints(ctx context.Context, baseRev string) (base, head string, err error) {
+	return resolveBranchEndpointsWith(ctx, baseRev, resolveCommit)
+}
+
+func resolveBranchEndpointsWith(
+	ctx context.Context,
+	baseRev string,
+	resolve func(context.Context, string) (string, error),
+) (string, string, error) {
+	const attempts = 3
+
+	for range attempts {
+		head, err := resolve(ctx, "HEAD")
+		if err != nil {
+			return "", "", err
+		}
+
+		base, err := resolve(ctx, baseRev)
+		if err != nil {
+			return "", "", err
+		}
+
+		after, err := resolve(ctx, "HEAD")
+		if err != nil {
+			return "", "", err
+		}
+
+		if after == head {
+			return base, head, nil
+		}
+	}
+
+	return "", "", errors.New("HEAD moved while resolving branch diff")
 }
 
 // errNoSuchRev is verifyRev's error when its revision names no one object.
@@ -183,13 +237,39 @@ func gitError(err error) error {
 	return err
 }
 
+// attrSourceOK reports whether git has --attr-source (2.40 and later).
+var attrSourceOK = sync.OnceValue(func() bool {
+	return execx.CommandContext(context.Background(), "git", "--attr-source=HEAD", "version").Run() == nil
+})
+
+// attrArgs prepends --attr-source=<rev> when rev is non-empty so git reads
+// .gitattributes from that commit instead of the current working tree. Git
+// before 2.40 has no --attr-source: it reads the working tree's, as before.
+func attrArgs(rev string, args ...string) []string {
+	return withAttrSource(attrSourceOK(), rev, args...)
+}
+
+// withAttrSource is attrArgs with git's support for --attr-source given.
+func withAttrSource(supported bool, rev string, args ...string) []string {
+	if rev == "" || !supported {
+		return args
+	}
+
+	return append([]string{"--attr-source=" + rev}, args...)
+}
+
 // GetDiff returns the diff for a given commit hash.
 func GetDiff(ctx context.Context, hash string) (string, error) {
 	if !IsGitRepo() {
 		return "", ErrNotAGitRepository
 	}
+	return commitDiff(ctx, "", hash)
+}
 
-	args := append([]string{"show", hash, "--"}, excludes(ctx)...)
+// commitDiff returns the diff for commit hash, reading attributes from
+// attrSource when non-empty.
+func commitDiff(ctx context.Context, attrSource, hash string) (string, error) {
+	args := attrArgs(attrSource, append([]string{"show", hash, "--"}, excludes(ctx)...)...)
 	cmd := execx.CommandContext(ctx, "git", args...)
 	output, err := cmd.Output()
 	if err != nil {
@@ -363,13 +443,13 @@ func branchRange(branch string) string {
 // GetBranchDiffStat returns the --stat summary for the changes on the current branch since it
 // forked from branch.
 func GetBranchDiffStat(ctx context.Context, branch string) string {
-	return rangeStat(ctx, branchRange(branch))
+	return rangeStat(ctx, "", branchRange(branch))
 }
 
 // rangeStat returns the --stat summary for the diff of rng, a range such
 // as "<base>...<head>", or "" if git can't make it.
-func rangeStat(ctx context.Context, rng string) string {
-	args := append([]string{"diff", "--stat", rng, "--"}, excludes(ctx)...)
+func rangeStat(ctx context.Context, attrSource, rng string) string {
+	args := attrArgs(attrSource, append([]string{"diff", "--stat", rng, "--"}, excludes(ctx)...)...)
 	out, err := execx.CommandContext(ctx, "git", args...).Output()
 	if err != nil {
 		return ""
@@ -379,7 +459,11 @@ func rangeStat(ctx context.Context, rng string) string {
 
 // GetCommitStat returns the --stat summary for a single commit.
 func GetCommitStat(ctx context.Context, hash string) string {
-	args := append([]string{"show", "--stat", hash, "--"}, excludes(ctx)...)
+	return commitStat(ctx, "", hash)
+}
+
+func commitStat(ctx context.Context, attrSource, hash string) string {
+	args := attrArgs(attrSource, append([]string{"show", "--stat", hash, "--"}, excludes(ctx)...)...)
 	out, err := execx.CommandContext(ctx, "git", args...).Output()
 	if err != nil {
 		return ""
@@ -397,23 +481,28 @@ func GetCurrentBranch(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(output)), nil
 }
 
+// rangeCommits returns the commits in rng (e.g. "<base>..<head>"), or nil if
+// git can't list them or there are none.
+func rangeCommits(ctx context.Context, rng string) []Commit {
+	out, err := execx.CommandContext(ctx, "git", "log", "-z", commitFormat, rng).Output()
+	if err != nil {
+		return nil
+	}
+	return parseCommits(out)
+}
+
 // GetBranchDiff returns the changes on the current branch since it forked
 // from branch, cut to limit.
 func GetBranchDiff(ctx context.Context, branch string, limit DiffLimit) (string, error) {
-	diff, _, err := branchDiff(ctx, branch, limit)
+	diff, _, err := rangeDiff(ctx, "", branchRange(branch), limit)
 	return diff, err
 }
 
-// branchDiff is GetBranchDiff that also returns the cut, or nil if the whole
-// diff fits.
-func branchDiff(ctx context.Context, branch string, limit DiffLimit) (string, *DiffCut, error) {
-	return rangeDiff(ctx, branchRange(branch), limit)
-}
-
-// rangeDiff is branchDiff for any range, such as "<base>...<head>". The
-// whole diff is read before it is cut, so its files can be ranked.
-func rangeDiff(ctx context.Context, rng string, limit DiffLimit) (string, *DiffCut, error) {
-	args := append([]string{"diff", rng, "--"}, excludes(ctx)...)
+// rangeDiff returns the diff for any range, such as "<base>...<head>", cut to
+// limit, and the cut if it was shortened. The whole diff is read before it is
+// cut, so its files can be ranked.
+func rangeDiff(ctx context.Context, attrSource, rng string, limit DiffLimit) (string, *DiffCut, error) {
+	args := attrArgs(attrSource, append([]string{"diff", rng, "--"}, excludes(ctx)...)...)
 	output, err := execx.CommandContext(ctx, "git", args...).Output()
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to get branch diff: %w", err)
@@ -1626,7 +1715,7 @@ func (r ReviewDiff) grepCmd(ctx context.Context, flags, globs, env []string, std
 	case ":":
 		args = append(args, "--cached")
 	default:
-		args = append(args, src)
+		args = append(attrArgs(src, args...), src)
 	}
 	args = append(args, "--")
 	args = append(args, globs...)
@@ -1729,32 +1818,48 @@ func GetReviewDiff(ctx context.Context, params ReviewDiffParams) (ReviewDiff, er
 		}
 
 	case params.branch != "":
-		var err error
-		r.Diff, r.Cut, err = branchDiff(ctx, params.branch, params.limit)
+		base, head, err := resolveBranchEndpoints(ctx, params.branch)
 		if err != nil {
 			return r, &BranchDiffError{Branch: params.branch, Err: err}
 		}
-		r.Stat = GetBranchDiffStat(ctx, params.branch)
-		// The diff is <branch>...HEAD, so uncommitted changes aren't in it.
-		r.source = "HEAD"
-		r.pathsArgs = []string{"diff", "--no-ext-diff", branchRange(params.branch)}
-		r.Commits, _ = GetBranchCommits(ctx, params.branch)
+
+		rng := base + "..." + head
+		r.Diff, r.Cut, err = rangeDiff(ctx, head, rng, params.limit)
+		if err != nil {
+			return r, &BranchDiffError{Branch: params.branch, Err: err}
+		}
+
+		r.Stat = rangeStat(ctx, head, rng)
+		// Pinned to the resolved HEAD commit SHA so a later checkout or
+		// branch move does not change what file reads and searches see.
+		r.source = head
+		r.pathsArgs = attrArgs(head, "diff", "--no-ext-diff", rng)
+		r.Commits = rangeCommits(ctx, base+".."+head)
 		if r.Diff == "" {
-			r.Ignored = changedPaths(execx.CommandContext(ctx, "git", "diff", "--name-only", "-z", branchRange(params.branch)))
+			r.Ignored = changedPaths(execx.CommandContext(ctx, "git", "diff", "--name-only", "-z", rng))
 		}
 
 	case params.commitHash != "":
-		r.source = params.commitHash
-		r.pathsArgs = []string{"show", "--format=", "--no-ext-diff", params.commitHash}
-		var err error
-		r.Diff, err = GetDiff(ctx, params.commitHash)
+		if !IsGitRepo() {
+			return r, ErrNotAGitRepository
+		}
+
+		commit, err := resolveCommit(ctx, params.commitHash)
 		if err != nil {
 			return r, err
 		}
+
+		r.source = commit
+		r.pathsArgs = attrArgs(commit, "show", "--format=", "--no-ext-diff", commit)
+		r.Diff, err = commitDiff(ctx, commit, commit)
+		if err != nil {
+			return r, err
+		}
+
 		r.Diff, r.Cut = truncateDiff(r.Diff, params.limit)
-		r.Stat = GetCommitStat(ctx, params.commitHash)
+		r.Stat = commitStat(ctx, commit, commit)
 		if r.Diff == "" {
-			r.Ignored = changedPaths(execx.CommandContext(ctx, "git", "show", "--name-only", "-z", "--format=", params.commitHash))
+			r.Ignored = changedPaths(execx.CommandContext(ctx, "git", "show", "--name-only", "-z", "--format=", commit))
 		}
 
 	default:
@@ -1819,7 +1924,7 @@ func (r *ReviewDiff) loadPR(ctx context.Context, params ReviewDiffParams) error 
 		local = meta.BaseSHA + "..." + meta.HeadSHA
 		r.prMergeBase = mergeBase(ctx, meta.BaseSHA, meta.HeadSHA)
 		// The whole pull request's, a diff since an earlier review too.
-		r.pathsArgs = []string{"diff", "--no-ext-diff", local}
+		r.pathsArgs = attrArgs(meta.HeadSHA, "diff", "--no-ext-diff", local)
 	}
 
 	if params.since != "" {
@@ -1847,7 +1952,7 @@ func (r *ReviewDiff) loadPR(ctx context.Context, params ReviewDiffParams) error 
 	case local != "":
 		// GitHub refuses the diff of a very large pull request.
 		var localErr error
-		r.Diff, r.Cut, localErr = rangeDiff(ctx, local, params.limit)
+		r.Diff, r.Cut, localErr = rangeDiff(ctx, meta.HeadSHA, local, params.limit)
 		if localErr != nil {
 			return fmt.Errorf("%w (the local diff of its commits failed too: %v)", err, localErr)
 		}
@@ -1862,7 +1967,7 @@ func (r *ReviewDiff) loadPR(ctx context.Context, params ReviewDiffParams) error 
 	}
 
 	if local != "" {
-		r.Stat = rangeStat(ctx, local)
+		r.Stat = rangeStat(ctx, meta.HeadSHA, local)
 	}
 	if r.Stat == "" && meta != nil {
 		r.Stat = formatPRFileStat(meta, r.ignoreRules(ctx))
@@ -1913,21 +2018,21 @@ func (r *ReviewDiff) loadSince(ctx context.Context, since, base string, meta *PR
 	if err != nil {
 		return fmt.Sprintf("could not list the commits since %s: %s", short, oneLine(err))
 	}
-	diff, cut, err := rangeDiff(ctx, rng, limit)
+	diff, cut, err := rangeDiff(ctx, head, rng, limit)
 	if err != nil {
 		return fmt.Sprintf("could not diff the changes since %s: %s", short, oneLine(err))
 	}
 
 	if r.prMergeBase != "" {
 		// Not cut: it only says which lines can take comments.
-		if whole, _, err := rangeDiff(ctx, r.prMergeBase+".."+head, DiffLimit{}); err == nil {
+		if whole, _, err := rangeDiff(ctx, head, r.prMergeBase+".."+head, DiffLimit{}); err == nil {
 			r.prDiff = whole
 		}
 	}
 
 	r.Diff, r.Cut, r.Since = diff, cut, since
 	r.Commits = parseCommits(out)
-	r.Stat = rangeStat(ctx, rng)
+	r.Stat = rangeStat(ctx, head, rng)
 	r.Notes += fmt.Sprintf("## Scope\n\nThis diff holds only the changes since Bark's last review of this pull request, at %s; the rest of the pull request was reviewed then.\n\n", short)
 	return ""
 }
