@@ -835,9 +835,94 @@ func plural(n int, one, many string) string {
 	return many
 }
 
-// hasCommit reports whether the local repository has the commit sha.
-func hasCommit(ctx context.Context, sha string) bool {
+// HasCommit reports whether the local repository has the commit sha.
+func HasCommit(ctx context.Context, sha string) bool {
 	return sha != "" && execx.CommandContext(ctx, "git", "cat-file", "-e", sha+"^{commit}").Run() == nil
+}
+
+// ErrNoOrigin is returned by FetchCommit when no remote named origin is
+// configured in the local repository.
+var ErrNoOrigin = errors.New("remote origin is not configured")
+
+// urlCredentialsRe matches userinfo in a URL so credentials embedded in a
+// remote or proxy URL are never echoed in error messages. When a URL is
+// ambiguous, the pattern masks too much rather than too little.
+var urlCredentialsRe = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s]+@`)
+
+// FetchCommit fetches sha from origin into the local repository without tags
+// or updating FETCH_HEAD, so commits no branch points to anymore (for example,
+// after a rebase or force-push) can still be diffed and read locally.
+func FetchCommit(ctx context.Context, sha string) error {
+	if !IsCommitSHA(sha) {
+		return fmt.Errorf("invalid commit SHA %q", sha)
+	}
+
+	short := sha[:min(7, len(sha))]
+
+	if _, err := execx.CommandContext(ctx, "git", "remote", "get-url", "origin").Output(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("failed to fetch commit %s: %w", short, ctx.Err())
+		}
+
+		// Exit code 2 is git remote get-url's "no such remote" status.
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 2 {
+			return fmt.Errorf("failed to fetch commit %s: %w", short, ErrNoOrigin)
+		}
+
+		return fmt.Errorf("failed to fetch commit %s: %w", short, sanitizedGitError(err))
+	}
+
+	cmd := execx.CommandContext(
+		ctx,
+		"git",
+		"fetch",
+		"--no-tags",
+		"--no-write-fetch-head",
+		"--no-recurse-submodules",
+		"--no-prune",
+		"--no-prune-tags",
+		"origin",
+		sha,
+	)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+
+	if _, err := cmd.Output(); err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("failed to fetch commit %s: %w", short, ctx.Err())
+		}
+
+		return fmt.Errorf("failed to fetch commit %s: %w", short, sanitizedGitError(err))
+	}
+
+	return nil
+}
+
+// sanitizedGitError is gitError with any credentials in URLs masked.
+func sanitizedGitError(err error) error {
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		if msg := strings.TrimSpace(string(exitErr.Stderr)); msg != "" {
+			msg = urlCredentialsRe.ReplaceAllString(msg, "${1}[REDACTED]@")
+			return fmt.Errorf("%w: %s", err, msg)
+		}
+	}
+
+	return err
+}
+
+// IsCommitSHA reports whether s is a full hex object ID (SHA-1 or SHA-256).
+func IsCommitSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+
+	return true
 }
 
 // PRElsewhere reports whether pull request pr, named as gh takes it, is in
@@ -851,7 +936,7 @@ func PRElsewhere(ctx context.Context, pr string) (github.Repo, bool) {
 	if err != nil || hasRemote(ctx, pull.Repo) {
 		return github.Repo{}, false
 	}
-	if ref, err := github.New().PullRef(ctx, pr); err == nil && hasCommit(ctx, ref.HeadSHA) {
+	if ref, err := github.New().PullRef(ctx, pr); err == nil && HasCommit(ctx, ref.HeadSHA) {
 		return github.Repo{}, false
 	}
 	return pull.Repo, true
@@ -860,7 +945,7 @@ func PRElsewhere(ctx context.Context, pr string) (github.Repo, bool) {
 // isElsewhere reports whether the pull request in repo with head commit
 // head isn't the local repository's (see ReviewDiff.elsewhere).
 func isElsewhere(ctx context.Context, repo github.Repo, head string) bool {
-	return repo != (github.Repo{}) && !hasCommit(ctx, head) && !hasRemote(ctx, repo)
+	return repo != (github.Repo{}) && !HasCommit(ctx, head) && !hasRemote(ctx, repo)
 }
 
 // hasRemote reports whether a remote of the local repository is repo on
@@ -1082,7 +1167,7 @@ func (r ReviewDiff) readFile(ctx context.Context, ref, path string) ([]byte, err
 // ctx isn't kept: the next caller asks again.
 func (r ReviewDiff) headIsLocal(ctx context.Context) bool {
 	if r.files == nil {
-		return hasCommit(ctx, r.prHead)
+		return HasCommit(ctx, r.prHead)
 	}
 
 	f := r.files
@@ -1092,7 +1177,7 @@ func (r ReviewDiff) headIsLocal(ctx context.Context) bool {
 		return f.headLocal
 	}
 
-	local := hasCommit(ctx, r.prHead)
+	local := HasCommit(ctx, r.prHead)
 	if ctx.Err() == nil {
 		f.headKnown, f.headLocal = true, local
 	}
@@ -1180,7 +1265,7 @@ func (r ReviewDiff) PRBaseFile(ctx context.Context, path string) (content []byte
 	if r.prBase == "" {
 		return nil, false, errors.New("couldn't tell which commit the pull request's base branch is at")
 	}
-	if !hasCommit(ctx, r.prBase) {
+	if !HasCommit(ctx, r.prBase) {
 		gh := github.New()
 		content, err := gh.FileContent(ctx, r.prRepo, r.prBase, path)
 		switch {
@@ -1730,7 +1815,7 @@ func (r *ReviewDiff) loadPR(ctx context.Context, params ReviewDiffParams) error 
 	// checks out with fetch-depth: 0). Three dots diff from the merge
 	// base, as GitHub does.
 	var local string
-	if meta != nil && hasCommit(ctx, meta.BaseSHA) && hasCommit(ctx, meta.HeadSHA) {
+	if meta != nil && HasCommit(ctx, meta.BaseSHA) && HasCommit(ctx, meta.HeadSHA) {
 		local = meta.BaseSHA + "..." + meta.HeadSHA
 		r.prMergeBase = mergeBase(ctx, meta.BaseSHA, meta.HeadSHA)
 		// The whole pull request's, a diff since an earlier review too.
@@ -1797,10 +1882,10 @@ func (r *ReviewDiff) loadSince(ctx context.Context, since, base string, meta *PR
 	if r.elsewhere {
 		return r.elsewhereError().Error()
 	}
-	if !hasCommit(ctx, head) {
+	if !HasCommit(ctx, head) {
 		return fmt.Sprintf("the pull request's head commit %s isn't in the local repository (check out with fetch-depth: 0)", head[:min(7, len(head))])
 	}
-	if !hasCommit(ctx, since) {
+	if !HasCommit(ctx, since) {
 		return fmt.Sprintf("%s, the commit the last review was made at, isn't in the local repository: it was rebased or force-pushed away, or the checkout is shallow", short)
 	}
 	if !IsAncestor(ctx, since, head) {
