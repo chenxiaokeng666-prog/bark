@@ -2,10 +2,10 @@ package tui
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 
+	"github.com/ionut-t/bark/v2/internal/git/gittest"
 	"github.com/ionut-t/bark/v2/internal/instructions"
 	"github.com/ionut-t/bark/v2/internal/reviewers"
 	"github.com/stretchr/testify/assert"
@@ -41,9 +41,11 @@ func TestLoaders(t *testing.T) {
 	// From a subdirectory of a repository, the reviewer file at its root
 	// is found.
 	t.Run("reviewer file from a subdirectory", func(t *testing.T) {
+		gittest.IsolateConfig(t)
+
 		root := t.TempDir()
 		t.Chdir(root)
-		require.NoError(t, exec.Command("git", "init", "-q").Run())
+		gitRun(t, root, "init", "-q")
 		require.NoError(t, os.MkdirAll(".bark", 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(".bark", "reviewer.md"), []byte("Repo persona."), 0o644))
 		require.NoError(t, os.MkdirAll(filepath.Join("internal", "pkg"), 0o755))

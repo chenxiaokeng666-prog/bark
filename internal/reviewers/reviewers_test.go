@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ionut-t/bark/v2/internal/git/gittest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -132,6 +133,8 @@ func TestFromFile(t *testing.T) {
 }
 
 func TestFromRepo(t *testing.T) {
+	gittest.IsolateConfig(t)
+
 	root := t.TempDir()
 	t.Chdir(root)
 	require.NoError(t, exec.Command("git", "init", "-q").Run())

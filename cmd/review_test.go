@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/ionut-t/bark/v2/internal/config"
+	"github.com/ionut-t/bark/v2/internal/git/gittest"
 	"github.com/ionut-t/bark/v2/internal/plain"
 	"github.com/ionut-t/bark/v2/tui"
 	"github.com/stretchr/testify/assert"
@@ -67,6 +68,8 @@ func TestReviewActionReadsPickedReviewer(t *testing.T) {
 // The repository's reviewer, which beats the preferred reviewers, is found
 // at the repository's root from a subdirectory too.
 func TestRepoReviewerExists(t *testing.T) {
+	gittest.IsolateConfig(t)
+
 	root := t.TempDir()
 	t.Chdir(root)
 	require.NoError(t, exec.Command("git", "init", "-q").Run())
@@ -158,12 +161,15 @@ func TestTUIReviewOption(t *testing.T) {
 // commit fails the command, which the TUI's exit status can't do, and the
 // review reads the commit it names, not a range.
 func TestHashCommit(t *testing.T) {
+	gittest.IsolateConfig(t)
+
 	t.Chdir(t.TempDir())
 	for _, args := range [][]string{
 		{"init", "-q"},
 		{"-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "first"},
 	} {
-		require.NoError(t, exec.Command("git", args...).Run())
+		out, err := exec.Command("git", args...).CombinedOutput()
+		require.NoError(t, err, "git %v: %s", args, out)
 	}
 	head, err := exec.Command("git", "rev-parse", "HEAD").Output()
 	require.NoError(t, err)
