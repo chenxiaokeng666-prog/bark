@@ -215,3 +215,195 @@ jobs:
 
           # Update the release with combined content
           gh release edit $VERSION --notes-file combined.md
+
+  # Points the Homebrew formula in ionut-t/homebrew-tap at the new release.
+  # GITHUB_TOKEN can't push to another repository, so this uses the
+  # HOMEBREW_TAP_TOKEN secret: a fine-grained token with "Contents: read and
+  # write" on the tap repository only.
+  homebrew:
+    needs: [release-please, publish]
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    runs-on: ubuntu-latest
+    # One file to download and one commit to push.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      at_version: ${{ steps.tap.outputs.at_version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Write the formula
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.release-please.outputs.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release download "$VERSION" --repo "$REPO" --pattern checksums.txt --dir "$RUNNER_TEMP"
+          scripts/homebrew-formula.sh "$VERSION" "$RUNNER_TEMP/checksums.txt" "$REPO" > "$RUNNER_TEMP/bark.rb"
+
+      - name: Push to the tap
+        id: tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ needs.release-please.outputs.tag_name }}
+          TAP: ${{ github.repository_owner }}/homebrew-tap
+          REPO: ${{ github.repository }}
+          # Git asks this helper for the token on clone and push, so it never
+          # lands in a command line or in tap/.git/config. The shell expands
+          # $TAP_TOKEN when Git runs the helper.
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: '!f() { echo username=x-access-token; echo "password=$TAP_TOKEN"; }; f'
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::HOMEBREW_TAP_TOKEN isn't set, so $TAP still has the previous release"
+            exit 1
+          fi
+          git clone --depth 1 "https://github.com/${TAP}.git" tap
+          cd tap
+          branch=$(git rev-parse --abbrev-ref HEAD)
+
+          # Other releases, of Bark or of other projects in the tap, can push
+          # between the clone and the push. A failed push whose branch moved
+          # starts again from the new tip, so the version check sees what
+          # they wrote. Three pushes at most; the fourth pass only checks
+          # whether the last one landed after all.
+          repo_re=$(printf '%s' "$REPO" | sed 's/[.]/\\./g')
+          url_re="^[[:space:]]*url \"https://github\\.com/$repo_re/releases/download/\\(v[0-9]\\{1,\\}\\.[0-9]\\{1,\\}\\.[0-9]\\{1,\\}\\)/bark-[a-z0-9-]*\"[[:space:]]*\$"
+          for attempt in 1 2 3 4; do
+            if [ "$attempt" -gt 1 ]; then
+              git reset --hard FETCH_HEAD
+            fi
+            base=$(git rev-parse HEAD)
+
+            # The formula must be a regular file: through a symlink, the cp
+            # below would change the link's target while git add stages the
+            # unchanged link.
+            if [ -L Formula ] || [ -L Formula/bark.rb ] || { [ -e Formula/bark.rb ] && [ ! -f Formula/bark.rb ]; }; then
+              echo "::error::$TAP's Formula/bark.rb isn't a regular file, so it's left as it is"
+              exit 1
+            fi
+
+            if [ -f Formula/bark.rb ]; then
+              # A rerun of an older release mustn't replace a newer formula.
+              # The release comes from the formula's url lines, which must
+              # all name the same one.
+              releases=$(sed -n "s|$url_re|\\1|p" Formula/bark.rb | sort -u)
+              if [ "$(printf '%s\n' "$releases" | grep -c .)" -gt 1 ]; then
+                echo "::error::$TAP's Formula/bark.rb names more than one release ($(echo $releases)), so it's left as it is; look at it before rerunning"
+                exit 1
+              fi
+              current=$releases
+              if [ -n "$current" ] && [ "$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+                echo "Formula/bark.rb is at $current, newer than $VERSION; leaving it"
+                exit 0
+              fi
+
+              # Replacing it is safe only if it's exactly what
+              # scripts/homebrew-formula.sh writes for its own release and
+              # checksums, so regenerate it from those and compare. Anything
+              # else, a hand edit or a source line in any form, stops here.
+              if [ -z "$current" ]; then
+                echo "::error::can't read which release $TAP's Formula/bark.rb has, so it's left as it is; look at it before rerunning"
+                exit 1
+              fi
+              # Each binary's url line is followed by its sha256 line; pair
+              # them into a checksums.txt for the generator.
+              awk '
+                match($0, /\/releases\/download\/[^\/"]+\/bark-[a-z0-9-]+"/) {
+                  bin = substr($0, RSTART, RLENGTH - 1)
+                  sub(/.*\//, "", bin)
+                  next
+                }
+                bin != "" && match($0, /sha256 "[0-9a-f]+"/) {
+                  print substr($0, RSTART + 8, RLENGTH - 9) "  " bin
+                  bin = ""
+                }
+              ' Formula/bark.rb > "$RUNNER_TEMP/tap-checksums.txt"
+              if ! "$GITHUB_WORKSPACE/scripts/homebrew-formula.sh" "$current" "$RUNNER_TEMP/tap-checksums.txt" "$REPO" > "$RUNNER_TEMP/tap-bark.rb" 2> /dev/null ||
+                ! cmp -s "$RUNNER_TEMP/tap-bark.rb" Formula/bark.rb; then
+                # $VERSION isn't older than $current here, so the advice can't
+                # downgrade the tap.
+                echo "::error::$TAP's Formula/bark.rb ($current) isn't what scripts/homebrew-formula.sh writes for it, so it's left as it is. If $VERSION changed the formula's template, put its formula in the tap by hand once; otherwise look at the tap's file first."
+                exit 1
+              fi
+            fi
+
+            mkdir -p Formula
+            cp "$RUNNER_TEMP/bark.rb" Formula/bark.rb
+            git add Formula/bark.rb
+            # A rerun after a successful push has nothing to commit.
+            if git diff --cached --quiet; then
+              echo "Formula/bark.rb is already at $VERSION"
+              echo "at_version=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::$TAP kept moving; rerun this job"
+              exit 1
+            fi
+            git -c user.name="github-actions[bot]" \
+                -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -m "bark ${VERSION#v}"
+
+            if git push origin "HEAD:$branch"; then
+              echo "at_version=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            # Only a push that lost a race is worth another go: one where the
+            # branch is no longer where this attempt started. If the push did
+            # land, the next attempt finds the formula already there.
+            git fetch --depth 1 origin "$branch"
+            if [ "$(git rev-parse FETCH_HEAD)" = "$base" ]; then
+              echo "::error::the push failed and $TAP didn't move"
+              exit 1
+            fi
+            echo "$TAP moved during the update; trying again"
+          done
+
+  # The Homebrew command goes into the release notes only once the tap has
+  # the release, so the notes never offer a formula the tap doesn't have yet.
+  # A job of its own, so that only this step can edit releases.
+  homebrew-notes:
+    needs: [release-please, homebrew]
+    if: ${{ needs.homebrew.outputs.at_version == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Add Homebrew to the release notes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.release-please.outputs.tag_name }}
+          REPO: ${{ github.repository }}
+          FORMULA: ${{ github.repository_owner }}/tap/bark
+          # Marks the section this job writes, so a rerun finds it and a
+          # changelog line that mentions the command doesn't count.
+          MARKER: "<!-- homebrew-install -->"
+        run: |
+          gh release view "$VERSION" --repo "$REPO" --json body -q .body > "$RUNNER_TEMP/notes.md"
+          if grep -qF "$MARKER" "$RUNNER_TEMP/notes.md"; then
+            echo "The release notes already have the Homebrew section"
+            exit 0
+          fi
+          # First under "## Installation", or at the end if the notes lost
+          # that heading.
+          awk -v formula="$FORMULA" -v marker="$MARKER" '
+            function brew() {
+              print ""
+              print marker
+              print "### Homebrew (macOS and Linux)"
+              print "```bash"
+              print "brew install " formula
+              print "```"
+            }
+            { print }
+            /^## Installation[[:space:]]*$/ && !done { brew(); done = 1 }
+            END { if (!done) brew() }
+          ' "$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/notes-brew.md"
+          gh release edit "$VERSION" --repo "$REPO" --notes-file "$RUNNER_TEMP/notes-brew.md"
