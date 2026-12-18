@@ -177,6 +177,7 @@ func TestParams_ExplicitCacheMode(t *testing.T) {
 		{name: "gpt-5.5 no cache options", model: "gpt-5.5", ctx: sharedCtx, wantExplicit: false, wantBreakpoint: false},
 		{name: "gpt-4o no cache options", model: "gpt-4o", ctx: sharedCtx, wantExplicit: false, wantBreakpoint: false},
 		{name: "fine-tuned unknown", model: "ft:gpt-6.2-sol:org::abc", ctx: sharedCtx, wantExplicit: false, wantBreakpoint: false},
+		{name: "openai vendor prefix rejected on direct openai", model: "openai/gpt-6.2-sol", ctx: sharedCtx, wantExplicit: false, wantBreakpoint: false},
 	}
 
 	for _, tt := range tests {
@@ -200,6 +201,23 @@ func TestParams_ExplicitCacheMode(t *testing.T) {
 			} else {
 				assert.Nil(t, got.Input[0].Content[0].PromptCacheBreakpoint)
 			}
+		})
+	}
+
+	for _, model := range []string{"gpt-6.2-sol", "openai/gpt-6.2-sol"} {
+		t.Run("unknown custom provider "+model, func(t *testing.T) {
+			o := NewWithOptions("custom", model, "fake-key", "")
+			assert.False(t, llm.SharesPrompts(o))
+
+			body, err := json.Marshal(o.params(sharedCtx, "system", "prompt"))
+			require.NoError(t, err)
+
+			var got payload
+			require.NoError(t, json.Unmarshal(body, &got))
+			require.Len(t, got.Input, 1)
+			require.Len(t, got.Input[0].Content, 1)
+			assert.Nil(t, got.PromptCacheOptions)
+			assert.Nil(t, got.Input[0].Content[0].PromptCacheBreakpoint)
 		})
 	}
 }
@@ -252,8 +270,8 @@ func TestSharesPrompts(t *testing.T) {
 }
 
 // OpenAI's error for a prompt over the context window is told apart, so
-// the check can fall back to its shorter layout.
-func TestGenerateShared_PromptTooLong(t *testing.T) {
+// callers can handle it uniformly.
+func TestPromptTooLong(t *testing.T) {
 	o := &OpenAI{
 		model: "gpt-6.2-sol",
 		client: openai.NewClient(
@@ -264,7 +282,10 @@ func TestGenerateShared_PromptTooLong(t *testing.T) {
 			option.WithMaxRetries(0),
 		),
 	}
-	_, err := o.GenerateShared(t.Context(), "system", "shared", "prompt")
+	_, err := o.Generate(t.Context(), "system", "prompt")
+	assert.ErrorIs(t, err, llm.ErrPromptTooLong)
+
+	_, err = o.GenerateShared(t.Context(), "system", "shared", "prompt")
 	assert.ErrorIs(t, err, llm.ErrPromptTooLong)
 
 	o.client = openai.NewClient(
@@ -274,9 +295,76 @@ func TestGenerateShared_PromptTooLong(t *testing.T) {
 			`{"error":{"message":"bad","type":"invalid_request_error","param":"model","code":"model_not_found"}}`)),
 		option.WithMaxRetries(0),
 	)
+	_, err = o.Generate(t.Context(), "system", "prompt")
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, llm.ErrPromptTooLong)
+
 	_, err = o.GenerateShared(t.Context(), "system", "shared", "prompt")
 	require.Error(t, err)
 	assert.NotErrorIs(t, err, llm.ErrPromptTooLong)
+
+	streamClient := func(sse string) *OpenAI {
+		return &OpenAI{
+			model: "gpt-6.2-sol",
+			client: openai.NewClient(
+				option.WithAPIKey("test"),
+				option.WithBaseURL("http://llm.test"),
+				option.WithHTTPClient(&http.Client{
+					Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+							Body:       io.NopCloser(strings.NewReader(sse)),
+							Request:    r,
+						}, nil
+					}),
+				}),
+				option.WithMaxRetries(0),
+			),
+		}
+	}
+
+	t.Run("SSE error event context_length_exceeded", func(t *testing.T) {
+		c := streamClient("event: error\ndata: " + `{"type":"error","code":"context_length_exceeded","message":"too long"}` + "\n\n")
+		out, errc := c.Stream(t.Context(), "system", "prompt")
+		for range out {
+		}
+		err := <-errc
+		require.Error(t, err)
+		assert.ErrorIs(t, err, llm.ErrPromptTooLong)
+	})
+
+	t.Run("SSE error event server_error", func(t *testing.T) {
+		c := streamClient("event: error\ndata: " + `{"type":"error","code":"server_error","message":"boom"}` + "\n\n")
+		out, errc := c.Stream(t.Context(), "system", "prompt")
+		for range out {
+		}
+		err := <-errc
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, llm.ErrPromptTooLong)
+	})
+
+	t.Run("SSE error event metadata raw context_length_exceeded", func(t *testing.T) {
+		c := streamClient("event: error\ndata: " + `{"type":"error","code":"provider_error","message":"Provider returned error","metadata":{"raw":{"error":{"code":"context_length_exceeded","message":"too long"}}}}` + "\n\n")
+		out, errc := c.Stream(t.Context(), "system", "prompt")
+		for range out {
+		}
+		err := <-errc
+		require.Error(t, err)
+		assert.ErrorIs(t, err, llm.ErrPromptTooLong)
+		assert.Contains(t, err.Error(), "too long")
+	})
+
+	t.Run("SSE error event context_length_exceeded with array param", func(t *testing.T) {
+		c := streamClient("event: error\ndata: " + `{"type":"error","code":"context_length_exceeded","message":"too long","param":["input"]}` + "\n\n")
+		out, errc := c.Stream(t.Context(), "system", "prompt")
+		for range out {
+		}
+		err := <-errc
+		require.Error(t, err)
+		assert.ErrorIs(t, err, llm.ErrPromptTooLong)
+		assert.Contains(t, err.Error(), "too long")
+	})
 }
 
 // reasoningServer answers with a two-part reasoning summary before the

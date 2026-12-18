@@ -50,11 +50,12 @@ func applySystem(params *responses.ResponseNewParams, system string) {
 //
 // The prompt goes as one user message, built as sharedParams builds its
 // first, so a later call that shares it sends the same input up to there.
-// On GPT-5.6 and later, explicit cache mode is on with no breakpoint unless
-// the model shares prompts and ctx is marked with llm.WithWillShare, so
-// one-shot calls don't pay to write their prompt to the cache.
+// On GPT-5.6 and later (direct or OpenRouter openai/*), explicit cache mode is
+// on with no breakpoint unless the model shares prompts and ctx is marked with
+// llm.WithWillShare, so one-shot calls don't pay to write their prompt to the
+// cache.
 func (o *OpenAI) params(ctx context.Context, system, prompt string) responses.ResponseNewParams {
-	cache := supportsExplicitCache(o.model) && o.SharesPrompts() && llm.WillShare(ctx)
+	cache := o.supportsExplicitCache() && o.SharesPrompts() && llm.WillShare(ctx)
 	return o.paramsFor(system, responses.ResponseNewParamsInputUnion{OfInputItemList: responses.ResponseInputParam{
 		userMessage(prompt, cache),
 	}})
@@ -63,13 +64,12 @@ func (o *OpenAI) params(ctx context.Context, system, prompt string) responses.Re
 // sharedParams builds a request whose input is shared, then prompt, each a
 // user message. GPT-6.2 and later put the instructions after the input, so
 // the calls' different system prompts don't break the match. On GPT-5.6 and
-// later, explicit cache mode puts a breakpoint on shared only, so OpenAI
-// reads the earlier call's cache entry there and doesn't pay to write
-// prompt to the cache.
+// later (direct or OpenRouter openai/*), explicit cache mode puts a breakpoint
+// on shared only, so OpenAI reads the earlier call's cache entry there and
+// doesn't pay to write prompt to the cache.
 func (o *OpenAI) sharedParams(system, shared, prompt string) responses.ResponseNewParams {
-	explicit := o.providerName() == "openai" && supportsExplicitCache(o.model)
 	return o.paramsFor(system, responses.ResponseNewParamsInputUnion{OfInputItemList: responses.ResponseInputParam{
-		userMessage(shared, explicit),
+		userMessage(shared, o.supportsExplicitCache()),
 		userMessage(prompt, false),
 	}})
 }
@@ -96,7 +96,7 @@ func (o *OpenAI) paramsFor(system string, input responses.ResponseNewParamsInput
 		params.Reasoning = shared.ReasoningParam{Effort: shared.ReasoningEffort(o.effort)}
 	}
 
-	if o.providerName() == "openai" && supportsExplicitCache(o.model) {
+	if o.supportsExplicitCache() {
 		params.PromptCacheOptions = responses.ResponseNewParamsPromptCacheOptions{Mode: "explicit"}
 	}
 
@@ -282,10 +282,18 @@ func (o *OpenAI) streamOnce(ctx context.Context, params responses.ResponseNewPar
 			if !sent && params.Reasoning.Summary != "" && refusesSummary(0, errorFields{Message: e.Message, Param: e.Param, Code: e.Code}) {
 				return nonEmpty(msg), nil
 			}
+			parsedMsg, tooLong := parseStreamErrorPayload([]byte(event.RawJSON()))
+			if parsedMsg != "" {
+				msg = parsedMsg
+			}
 			if msg == "" {
 				msg = "stream error"
 			}
-			return "", fmt.Errorf("%s stream error: %s", o.providerName(), msg)
+			err := fmt.Errorf("%s stream error: %s", o.providerName(), msg)
+			if tooLong {
+				return "", fmt.Errorf("%w: %w", llm.ErrPromptTooLong, err)
+			}
+			return "", err
 		case "response.output_text.delta":
 			resp.Content = event.AsResponseOutputTextDelta().Delta
 		case "response.reasoning_summary_text.delta":
@@ -333,10 +341,84 @@ func (o *OpenAI) Generate(ctx context.Context, system, prompt string) (llm.Respo
 // SharesPrompts reports whether the model can read a shared prompt from
 // another call's cache (see llm.Sharer): only one that puts the
 // instructions after the input, which OpenAI's docs say GPT-6.2 and later
-// do. On others the calls' different instructions come first, so sharing
-// would only make the call longer.
+// do (including OpenRouter openai/* slugs). On others the calls' different
+// instructions come first, so sharing would only make the call longer.
 func (o *OpenAI) SharesPrompts() bool {
-	return o.providerName() == "openai" && instructionsAfterInput(o.model)
+	return instructionsAfterInput(o.openaiModel())
+}
+
+// openaiModel returns the normalized OpenAI model name when the client targets
+// OpenAI directly or an openai/* model on OpenRouter, or "" otherwise.
+func (o *OpenAI) openaiModel() string {
+	if !isASCIIModel(o.model) {
+		return ""
+	}
+
+	m := strings.ToLower(o.model)
+
+	switch o.providerName() {
+	case "openai":
+		return m
+	case "openrouter":
+		rest, ok := strings.CutPrefix(m, "openai/")
+		if !ok || rest == "" || strings.Contains(rest, "/") {
+			return ""
+		}
+
+		parts := strings.Split(rest, ":")
+		if !isOpenRouterSlug(parts[0]) {
+			return ""
+		}
+
+		for _, suffix := range parts[1:] {
+			if !isOpenRouterModifier(suffix) {
+				return ""
+			}
+		}
+
+		return parts[0]
+	default:
+		return ""
+	}
+}
+
+func isOpenRouterSlug(s string) bool {
+	return isOpenRouterToken(s, true)
+}
+
+func isOpenRouterModifier(s string) bool {
+	return isOpenRouterToken(s, false)
+}
+
+func isOpenRouterToken(s string, allowDot bool) bool {
+	hasAlnum := false
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+			hasAlnum = true
+			continue
+		}
+		if c == '_' || c == '-' || (allowDot && c == '.') {
+			continue
+		}
+		return false
+	}
+
+	return hasAlnum
+}
+
+func isASCIIModel(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (o *OpenAI) supportsExplicitCache() bool {
+	return supportsExplicitCache(o.openaiModel())
 }
 
 // gptVersion reads the version of a "gpt-N" or "gpt-N.M" model name, alone
@@ -345,12 +427,16 @@ var gptVersion = regexp.MustCompile(`^gpt-(\d+)(?:\.(\d+))?(?:-|$)`)
 
 // instructionsAfterInput reports whether model is known to be GPT-6.2 or
 // later.
-func instructionsAfterInput(model string) bool { return gptAtLeast(model, 6, 2) }
+func instructionsAfterInput(model string) bool {
+	return gptAtLeast(model, 6, 2)
+}
 
 // supportsExplicitCache reports whether model is known to be GPT-5.6 or
 // later, the earliest models that accept prompt_cache_options and
 // prompt_cache_breakpoint.
-func supportsExplicitCache(model string) bool { return gptAtLeast(model, 5, 6) }
+func supportsExplicitCache(model string) bool {
+	return gptAtLeast(model, 5, 6)
+}
 
 func gptAtLeast(model string, minMajor, minMinor int) bool {
 	m := gptVersion.FindStringSubmatch(model)
@@ -371,14 +457,8 @@ func gptAtLeast(model string, minMajor, minMinor int) bool {
 }
 
 // GenerateShared sends shared and prompt as two messages (see sharedParams).
-// A call over the model's context window wraps llm.ErrPromptTooLong.
 func (o *OpenAI) GenerateShared(ctx context.Context, system, shared, prompt string) (llm.Response, error) {
-	resp, err := o.generate(ctx, o.sharedParams(system, shared, prompt))
-	var apiErr *openai.Error
-	if errors.As(err, &apiErr) && apiErr.Code == "context_length_exceeded" {
-		err = fmt.Errorf("%w: %w", llm.ErrPromptTooLong, err)
-	}
-	return resp, err
+	return o.generate(ctx, o.sharedParams(system, shared, prompt))
 }
 
 func (o *OpenAI) generate(ctx context.Context, params responses.ResponseNewParams) (llm.Response, error) {
@@ -749,7 +829,9 @@ func (e *streamError) Error() string {
 	return fmt.Sprintf("%s stream error: upstream error", e.provider)
 }
 
-func (e *streamError) Unwrap() error { return e.err }
+func (e *streamError) Unwrap() error {
+	return e.err
+}
 
 func (o *OpenAI) wrapError(err error) error {
 	if err == nil {
@@ -757,50 +839,123 @@ func (o *OpenAI) wrapError(err error) error {
 	}
 
 	if oe, ok := errors.AsType[*openai.Error](err); ok {
-		msg := appendDetail(sanitizeErrorMessage(oe.Message), metadataDetail(oe.JSON.ExtraFields["metadata"]))
-		return &apiError{
+		metaRaw := metadataRaw(oe.JSON.ExtraFields["metadata"])
+		msg := appendDetail(sanitizeErrorMessage(oe.Message), extractRawMessage(metaRaw))
+		wrapped := error(&apiError{
 			provider: o.providerName(),
 			status:   oe.StatusCode,
 			message:  msg,
 			err:      err,
+		})
+		if isContextLengthExceeded(oe.Code, metaRaw) {
+			return fmt.Errorf("%w: %w", llm.ErrPromptTooLong, wrapped)
 		}
+
+		return wrapped
 	}
 
 	if se, ok := errors.AsType[*ssestream.StreamError](err); ok {
 		var payload struct {
-			Error struct {
-				Message  string `json:"message"`
-				Metadata struct {
-					Raw json.RawMessage `json:"raw"`
-				} `json:"metadata"`
-			} `json:"error"`
+			Error json.RawMessage `json:"error"`
 		}
 		var msg string
-		if json.Unmarshal(se.Event.Data, &payload) == nil {
-			msg = appendDetail(sanitizeErrorMessage(payload.Error.Message), extractRawMessage(payload.Error.Metadata.Raw))
+		var tooLong bool
+		if json.Unmarshal(se.Event.Data, &payload) == nil && len(payload.Error) > 0 {
+			msg, tooLong = parseStreamErrorPayload(payload.Error)
 		}
-		return &streamError{
+		wrapped := error(&streamError{
 			provider: o.providerName(),
 			message:  msg,
 			err:      err,
+		})
+		if tooLong {
+			return fmt.Errorf("%w: %w", llm.ErrPromptTooLong, wrapped)
 		}
+
+		return wrapped
 	}
 
 	return fmt.Errorf("%s request failed: %w", o.providerName(), err)
 }
 
-func metadataDetail(f respjson.Field) string {
+func parseStreamErrorPayload(data []byte) (msg string, tooLong bool) {
+	var fields struct {
+		Message  json.RawMessage `json:"message"`
+		Code     json.RawMessage `json:"code"`
+		Metadata json.RawMessage `json:"metadata"`
+	}
+	if json.Unmarshal(data, &fields) != nil {
+		return "", false
+	}
+
+	var outerMsg, outerCode string
+	_ = json.Unmarshal(fields.Message, &outerMsg)
+	_ = json.Unmarshal(fields.Code, &outerCode)
+
+	var meta struct {
+		Raw json.RawMessage `json:"raw"`
+	}
+	_ = json.Unmarshal(fields.Metadata, &meta)
+
+	msg = appendDetail(sanitizeErrorMessage(outerMsg), extractRawMessage(meta.Raw))
+	tooLong = isContextLengthExceeded(outerCode, meta.Raw)
+
+	return msg, tooLong
+}
+
+func isContextLengthExceeded(code string, metaRaw json.RawMessage) bool {
+	return code == "context_length_exceeded" || upstreamErrorCode(metaRaw) == "context_length_exceeded"
+}
+
+func upstreamErrorCode(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+
+	var encoded string
+	if json.Unmarshal([]byte(trimmed), &encoded) == nil {
+		trimmed = strings.TrimSpace(encoded)
+		if trimmed == "" || trimmed == "null" {
+			return ""
+		}
+	}
+
+	var wrapped struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if json.Unmarshal([]byte(trimmed), &wrapped) == nil && len(wrapped.Error) > 0 && wrapped.Error[0] == '{' {
+		trimmed = string(wrapped.Error)
+	}
+
+	var fields struct {
+		Code json.RawMessage `json:"code"`
+	}
+	if json.Unmarshal([]byte(trimmed), &fields) != nil {
+		return ""
+	}
+
+	var code string
+	_ = json.Unmarshal(fields.Code, &code)
+	return code
+}
+
+func metadataRaw(f respjson.Field) json.RawMessage {
 	raw := f.Raw()
 	if raw == "" || raw == "null" {
-		return ""
+		return nil
 	}
 	var meta struct {
 		Raw json.RawMessage `json:"raw"`
 	}
 	if json.Unmarshal([]byte(raw), &meta) != nil {
-		return ""
+		return nil
 	}
-	return extractRawMessage(meta.Raw)
+	return meta.Raw
+}
+
+func metadataDetail(f respjson.Field) string {
+	return extractRawMessage(metadataRaw(f))
 }
 
 func extractRawMessage(raw json.RawMessage) string {
