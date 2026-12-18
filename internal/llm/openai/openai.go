@@ -2,26 +2,40 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ionut-t/bark/v2/internal/llm"
+	"github.com/ionut-t/bark/v2/internal/redact"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/packages/respjson"
+	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
 )
 
 type OpenAI struct {
-	model string
+	provider string
+	model    string
 	// effort is low, medium or high; "" leaves reasoning to the model.
 	effort     string
 	client     openai.Client
 	httpClient *http.Client
+}
+
+func (o *OpenAI) providerName() string {
+	if o.provider == "" {
+		return "openai"
+	}
+	return o.provider
 }
 
 func applySystem(params *responses.ResponseNewParams, system string) {
@@ -52,8 +66,9 @@ func (o *OpenAI) params(ctx context.Context, system, prompt string) responses.Re
 // reads the earlier call's cache entry there and doesn't pay to write
 // prompt to the cache.
 func (o *OpenAI) sharedParams(system, shared, prompt string) responses.ResponseNewParams {
+	explicit := o.providerName() == "openai" && supportsExplicitCache(o.model)
 	return o.paramsFor(system, responses.ResponseNewParamsInputUnion{OfInputItemList: responses.ResponseInputParam{
-		userMessage(shared, supportsExplicitCache(o.model)),
+		userMessage(shared, explicit),
 		userMessage(prompt, false),
 	}})
 }
@@ -80,7 +95,7 @@ func (o *OpenAI) paramsFor(system string, input responses.ResponseNewParamsInput
 		params.Reasoning = shared.ReasoningParam{Effort: shared.ReasoningEffort(o.effort)}
 	}
 
-	if supportsExplicitCache(o.model) {
+	if o.providerName() == "openai" && supportsExplicitCache(o.model) {
 		params.PromptCacheOptions = responses.ResponseNewParamsPromptCacheOptions{Mode: "explicit"}
 	}
 
@@ -91,6 +106,32 @@ func New(model, apiKey, effort string) *OpenAI {
 	httpClient := llm.HTTPClient()
 	client := openai.NewClient(option.WithAPIKey(apiKey), option.WithHTTPClient(httpClient))
 	return &OpenAI{
+		provider:   "openai",
+		model:      model,
+		effort:     effort,
+		client:     client,
+		httpClient: httpClient,
+	}
+}
+
+// NewWithOptions creates a Responses API client for provider without reading
+// OpenAI environment variables (OPENAI_BASE_URL, OPENAI_API_KEY,
+// OPENAI_ORG_ID, OPENAI_PROJECT_ID, OPENAI_CUSTOM_HEADERS).
+func NewWithOptions(provider, model, apiKey, effort string, opts ...option.RequestOption) *OpenAI {
+	if provider == "" {
+		provider = "openai"
+	}
+	httpClient := llm.HTTPClient()
+	reqOpts := append([]option.RequestOption{
+		option.WithEnvironmentProduction(),
+		option.WithAPIKey(apiKey),
+		option.WithHTTPClient(httpClient),
+	}, opts...)
+	client := openai.Client{
+		Responses: responses.NewResponseService(reqOpts...),
+	}
+	return &OpenAI{
+		provider:   provider,
 		model:      model,
 		effort:     effort,
 		client:     client,
@@ -114,10 +155,12 @@ func (o *OpenAI) Stream(ctx context.Context, system, prompt string) (<-chan llm.
 		params := o.params(ctx, system, prompt)
 
 		stream := o.client.Responses.NewStreaming(ctx, params)
+		var usage *llm.Usage
+		var truncated, finished bool
 		// Runs before close(errChan). The send must not block: errChan may
 		// already hold an earlier error that nobody reads, so the first wins.
 		defer func() {
-			if err := stream.Close(); err != nil {
+			if err := stream.Close(); err != nil && !finished {
 				select {
 				case errChan <- fmt.Errorf("close stream: %w", err):
 				default:
@@ -125,8 +168,7 @@ func (o *OpenAI) Stream(ctx context.Context, system, prompt string) (<-chan llm.
 			}
 		}()
 
-		var usage *llm.Usage
-		var truncated bool
+	streamLoop:
 		for stream.Next() {
 			select {
 			case <-ctx.Done():
@@ -138,13 +180,27 @@ func (o *OpenAI) Stream(ctx context.Context, system, prompt string) (<-chan llm.
 			event := stream.Current()
 			switch event.Type {
 			case "response.completed":
-				usage = usageOf(event.AsResponseCompleted().Response.Usage)
-				continue
+				usage = responseUsage(event.AsResponseCompleted().Response)
+				finished = true
+				break streamLoop
 			case "response.incomplete":
 				resp := event.AsResponseIncomplete().Response
-				usage = usageOf(resp.Usage)
+				usage = responseUsage(resp)
 				truncated = atLimit(resp)
-				continue
+				finished = true
+				break streamLoop
+			case "response.failed":
+				resp := event.AsResponseFailed().Response
+				errChan <- o.failedError(resp.Error)
+				return
+			case "error":
+				e := event.AsError()
+				msg := sanitizeErrorMessage(e.Message)
+				if msg == "" {
+					msg = "stream error"
+				}
+				errChan <- fmt.Errorf("%s stream error: %s", o.providerName(), msg)
+				return
 			}
 
 			if event.Type != "response.output_text.delta" {
@@ -167,15 +223,24 @@ func (o *OpenAI) Stream(ctx context.Context, system, prompt string) (<-chan llm.
 			}
 		}
 
-		if err := stream.Err(); err != nil {
-			errChan <- err
-		} else if usage != nil || truncated {
-			select {
-			case out <- llm.Response{Usage: usage, Truncated: truncated, Time: time.Now()}:
-			case <-ctx.Done():
-				errChan <- ctx.Err()
-				return
+		if finished {
+			if usage != nil || truncated {
+				select {
+				case out <- llm.Response{Usage: usage, Truncated: truncated, Time: time.Now()}:
+				case <-ctx.Done():
+					errChan <- ctx.Err()
+					return
+				}
 			}
+			return
+		}
+
+		if err := stream.Err(); err != nil {
+			errChan <- o.wrapError(err)
+		} else if ctx.Err() != nil {
+			errChan <- ctx.Err()
+		} else {
+			errChan <- fmt.Errorf("%s stream ended before the response completed", o.providerName())
 		}
 	}()
 
@@ -191,7 +256,9 @@ func (o *OpenAI) Generate(ctx context.Context, system, prompt string) (llm.Respo
 // instructions after the input, which OpenAI's docs say GPT-6.2 and later
 // do. On others the calls' different instructions come first, so sharing
 // would only make the call longer.
-func (o *OpenAI) SharesPrompts() bool { return instructionsAfterInput(o.model) }
+func (o *OpenAI) SharesPrompts() bool {
+	return o.providerName() == "openai" && instructionsAfterInput(o.model)
+}
 
 // gptVersion reads the version of a "gpt-N" or "gpt-N.M" model name, alone
 // or followed by "-"; any other name, a fine-tuned model's say, is unknown.
@@ -242,20 +309,229 @@ func (o *OpenAI) generate(ctx context.Context, params responses.ResponseNewParam
 
 	resp, err := o.client.Responses.New(ctx, params)
 	if err != nil {
-		return llm.Response{}, fmt.Errorf("openai request failed: %w", err)
+		return llm.Response{}, o.wrapError(err)
+	}
+
+	usage := responseUsage(*resp)
+	truncated := atLimit(*resp)
+
+	if resp.Status == responses.ResponseStatusFailed || resp.Error.Message != "" || resp.Error.Code != "" {
+		return llm.Response{
+			Time:      time.Now(),
+			Usage:     usage,
+			Truncated: truncated,
+		}, o.failedError(resp.Error)
 	}
 
 	text := resp.OutputText()
 	if text == "" {
-		return llm.Response{}, fmt.Errorf("no response from LLM")
+		return llm.Response{
+			Time:      time.Now(),
+			Usage:     usage,
+			Truncated: truncated,
+		}, fmt.Errorf("no response from LLM")
 	}
 
 	return llm.Response{
 		Content:   text,
 		Time:      time.Now(),
-		Usage:     usageOf(resp.Usage),
-		Truncated: atLimit(*resp),
+		Usage:     usage,
+		Truncated: truncated,
 	}, nil
+}
+
+func responseUsage(resp responses.Response) *llm.Usage {
+	raw := resp.JSON.Usage.Raw()
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	return usageOf(resp.Usage)
+}
+
+func (o *OpenAI) failedError(err responses.ResponseError) error {
+	msg := sanitizeErrorMessage(err.Message)
+	if msg == "" {
+		msg = "response failed"
+	}
+	e := fmt.Errorf("%s request failed: %s", o.providerName(), msg)
+	if err.Code == "context_length_exceeded" {
+		return fmt.Errorf("%w: %w", llm.ErrPromptTooLong, e)
+	}
+	return e
+}
+
+// apiError surfaces the provider name, HTTP status, and error message for
+// *openai.Error instead of the SDK's hardcoded "OpenAI API error: <status>",
+// while preserving Unwrap so errors.As still inspects the SDK error.
+type apiError struct {
+	provider string
+	status   int
+	message  string
+	err      error
+}
+
+func (e *apiError) Error() string {
+	status := strconv.Itoa(e.status)
+	if text := http.StatusText(e.status); text != "" {
+		status += " " + text
+	}
+	if e.message != "" {
+		return fmt.Sprintf("%s API error (%s): %s", e.provider, status, e.message)
+	}
+	return fmt.Sprintf("%s API error (%s)", e.provider, status)
+}
+
+func (e *apiError) Unwrap() error { return e.err }
+
+// streamError surfaces a sanitized message for *ssestream.StreamError without
+// exposing raw upstream event payloads in Error(), while preserving Unwrap.
+type streamError struct {
+	provider string
+	message  string
+	err      error
+}
+
+func (e *streamError) Error() string {
+	if e.message != "" {
+		return fmt.Sprintf("%s stream error: %s", e.provider, e.message)
+	}
+	return fmt.Sprintf("%s stream error: upstream error", e.provider)
+}
+
+func (e *streamError) Unwrap() error { return e.err }
+
+func (o *OpenAI) wrapError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	if oe, ok := errors.AsType[*openai.Error](err); ok {
+		msg := appendDetail(sanitizeErrorMessage(oe.Message), metadataDetail(oe.JSON.ExtraFields["metadata"]))
+		return &apiError{
+			provider: o.providerName(),
+			status:   oe.StatusCode,
+			message:  msg,
+			err:      err,
+		}
+	}
+
+	if se, ok := errors.AsType[*ssestream.StreamError](err); ok {
+		var payload struct {
+			Error struct {
+				Message  string `json:"message"`
+				Metadata struct {
+					Raw json.RawMessage `json:"raw"`
+				} `json:"metadata"`
+			} `json:"error"`
+		}
+		var msg string
+		if json.Unmarshal(se.Event.Data, &payload) == nil {
+			msg = appendDetail(sanitizeErrorMessage(payload.Error.Message), extractRawMessage(payload.Error.Metadata.Raw))
+		}
+		return &streamError{
+			provider: o.providerName(),
+			message:  msg,
+			err:      err,
+		}
+	}
+
+	return fmt.Errorf("%s request failed: %w", o.providerName(), err)
+}
+
+func metadataDetail(f respjson.Field) string {
+	raw := f.Raw()
+	if raw == "" || raw == "null" {
+		return ""
+	}
+	var meta struct {
+		Raw json.RawMessage `json:"raw"`
+	}
+	if json.Unmarshal([]byte(raw), &meta) != nil {
+		return ""
+	}
+	return extractRawMessage(meta.Raw)
+}
+
+func extractRawMessage(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var encoded string
+	if json.Unmarshal([]byte(trimmed), &encoded) == nil {
+		trimmed = strings.TrimSpace(encoded)
+		if trimmed == "" || trimmed == "null" {
+			return ""
+		}
+	}
+
+	var fields struct {
+		Message json.RawMessage `json:"message"`
+		Error   json.RawMessage `json:"error"`
+	}
+
+	if json.Unmarshal([]byte(trimmed), &fields) != nil {
+		return ""
+	}
+
+	if len(fields.Error) > 0 {
+		var nested struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(fields.Error, &nested) == nil {
+			if m := sanitizeErrorMessage(nested.Message); m != "" {
+				return m
+			}
+		}
+	}
+
+	if len(fields.Message) > 0 {
+		var msg string
+		if json.Unmarshal(fields.Message, &msg) == nil {
+			if m := sanitizeErrorMessage(msg); m != "" {
+				return m
+			}
+		}
+	}
+
+	return ""
+}
+
+const maxErrorMessageRunes = 500
+
+var ansiEscapeRE = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+
+func sanitizeErrorMessage(msg string) string {
+	if msg == "" {
+		return ""
+	}
+	msg = ansiEscapeRE.ReplaceAllString(msg, "")
+	msg = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, msg)
+	msg = strings.Join(strings.Fields(msg), " ")
+	msg, _ = redact.Mask(msg)
+	runes := []rune(msg)
+	if len(runes) > maxErrorMessageRunes {
+		return string(runes[:maxErrorMessageRunes]) + "..."
+	}
+	return msg
+}
+
+func appendDetail(msg, detail string) string {
+	if detail == "" {
+		return msg
+	}
+	if msg == "" {
+		return detail
+	}
+	if strings.Contains(msg, detail) {
+		return msg
+	}
+	return msg + ": " + detail
 }
 
 // atLimit says whether the response stopped because it reached the output
@@ -265,7 +541,10 @@ func atLimit(r responses.Response) bool {
 }
 
 // usageOf converts OpenAI's usage. Its input count includes cached tokens,
-// and its output count includes reasoning.
+// and its output count includes reasoning. Providers such as OpenRouter
+// also report a top-level cost field in USD (and for BYOK calls where
+// is_byok is true, report the OpenRouter platform fee in cost and the
+// provider inference cost in cost_details.upstream_inference_cost).
 func usageOf(u responses.ResponseUsage) *llm.Usage {
 	return &llm.Usage{
 		InputTokens:       u.InputTokens,
@@ -273,5 +552,108 @@ func usageOf(u responses.ResponseUsage) *llm.Usage {
 		TotalTokens:       u.TotalTokens,
 		CachedInputTokens: u.InputTokensDetails.CachedTokens,
 		CacheWriteTokens:  u.InputTokensDetails.CacheWriteTokens,
+		Cost:              usageCost(u.JSON.ExtraFields),
 	}
+}
+
+func usageCost(fields map[string]respjson.Field) *float64 {
+	var cost float64
+	hasCost := false
+	if f, ok := fields["cost"]; ok {
+		if raw := strings.TrimSpace(f.Raw()); raw != "" && raw != "null" {
+			v, valid := parseNonNegativeFloat(raw)
+			if !valid {
+				return nil
+			}
+
+			cost = v
+			hasCost = true
+		}
+	}
+
+	byok, ok := isBYOK(fields)
+	if !ok {
+		return nil
+	}
+
+	if byok {
+		if !hasCost {
+			return nil
+		}
+
+		upstream, ok := upstreamInferenceCost(fields)
+		if !ok {
+			return nil
+		}
+
+		total := cost + upstream
+		if math.IsNaN(total) || math.IsInf(total, 0) || total < 0 {
+			return nil
+		}
+
+		return &total
+	}
+
+	if !hasCost {
+		return nil
+	}
+	return &cost
+}
+
+func parseNonNegativeFloat(raw string) (float64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" {
+		return 0, false
+	}
+
+	var v float64
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return 0, false
+	}
+
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, false
+	}
+
+	return v, true
+}
+
+func isBYOK(fields map[string]respjson.Field) (bool, bool) {
+	f, ok := fields["is_byok"]
+	if !ok {
+		return false, true
+	}
+
+	raw := strings.TrimSpace(f.Raw())
+	if raw == "" || raw == "null" {
+		return false, false
+	}
+
+	var byok bool
+	if json.Unmarshal([]byte(raw), &byok) != nil {
+		return false, false
+	}
+
+	return byok, true
+}
+
+func upstreamInferenceCost(fields map[string]respjson.Field) (float64, bool) {
+	f, ok := fields["cost_details"]
+	if !ok {
+		return 0, false
+	}
+
+	raw := strings.TrimSpace(f.Raw())
+	if raw == "" || raw == "null" {
+		return 0, false
+	}
+
+	var details struct {
+		UpstreamInferenceCost json.RawMessage `json:"upstream_inference_cost"`
+	}
+	if json.Unmarshal([]byte(raw), &details) != nil {
+		return 0, false
+	}
+
+	return parseNonNegativeFloat(string(details.UpstreamInferenceCost))
 }

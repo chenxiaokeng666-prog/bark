@@ -33,6 +33,7 @@ func TestValidateProvider_HandlesEverySupportedProvider(t *testing.T) {
 		hasOpenAI:         true,
 		hasOllama:         true,
 		hasAnthropic:      true,
+		hasOpenRouter:     true,
 	}
 
 	for _, provider := range config.SupportedProviders() {
@@ -67,9 +68,12 @@ func TestNewInfersProviderFromOverriddenModel(t *testing.T) {
 }
 
 func TestResolveProvider(t *testing.T) {
-	all := &providerCredentials{hasGemini: true, hasVertexAI: true, hasOpenAI: true, hasAnthropic: true, hasOllama: true}
+	all := &providerCredentials{hasGemini: true, hasVertexAI: true, hasOpenAI: true, hasAnthropic: true, hasOpenRouter: true, hasOllama: true}
 	vertexOnly := &providerCredentials{hasVertexAI: true}
 	geminiOnly := &providerCredentials{hasGemini: true}
+	ollamaOnly := &providerCredentials{hasOllama: true}
+	openRouterOnly := &providerCredentials{hasOpenRouter: true}
+	ollamaAndOpenRouter := &providerCredentials{hasOllama: true, hasOpenRouter: true}
 
 	tests := []struct {
 		name     string
@@ -80,10 +84,13 @@ func TestResolveProvider(t *testing.T) {
 		want     string
 		wantErr  error
 	}{
-		// A pinned provider always wins, even over an obvious model name.
+		// Pinned provider always wins, even over an obvious model name.
 		{name: "pinned wins", provider: "openai", pinned: true, model: "claude-sonnet-5-5", creds: all, want: "openai"},
+		{name: "pinned openrouter wins over gpt model", provider: "openrouter", pinned: true, model: "gpt-5", creds: all, want: "openrouter"},
+		{name: "pinned openrouter wins over claude model", provider: "openrouter", pinned: true, model: "claude-sonnet-5-5", creds: all, want: "openrouter"},
 		{name: "pinned is normalised", provider: " Anthropic ", pinned: true, model: "x", creds: all, want: "anthropic"},
 		{name: "pinned ollama with a gpt- name", provider: "ollama", pinned: true, model: "gpt-oss:20b", creds: all, want: "ollama"},
+		{name: "pinned ollama wins over vendor/model", provider: "ollama", pinned: true, model: "user/local-model", creds: all, want: "ollama"},
 
 		// An unpinned provider gives way to a model that names another.
 		{name: "claude", provider: "gemini", model: "claude-sonnet-5-5", creds: all, want: "anthropic"},
@@ -92,6 +99,21 @@ func TestResolveProvider(t *testing.T) {
 		{name: "fine-tune", provider: "gemini", model: "ft:gpt-4o-mini:org::abc", creds: all, want: "openai"},
 		{name: "case-insensitive", provider: "gemini", model: "Claude-Opus-5-5", creds: all, want: "anthropic"},
 		{name: "no provider at all", model: "claude-sonnet-5-5", creds: all, want: "anthropic"},
+		{name: "openrouter vendor/model over gemini", provider: "gemini", model: "qwen/qwen3-coder", creds: all, want: "openrouter"},
+		{name: "openrouter suffix over gemini", provider: "gemini", model: "qwen/qwen3-coder:free", creds: all, want: "openrouter"},
+		{name: "openrouter vendor/model without provider keeps openrouter over ollama", model: "qwen/qwen3-coder", creds: ollamaAndOpenRouter, want: "openrouter"},
+		{name: "openrouter vendor/model without provider beats other keys", model: "qwen/qwen3-coder", creds: all, want: "openrouter"},
+		{name: "openrouter/auto over openai", provider: "openai", model: "openrouter/auto", creds: all, want: "openrouter"},
+
+		// Bare and suffixed vendor/model slugs run on both OpenRouter and Ollama.
+		{name: "bare vendor/model keeps configured ollama", provider: "ollama", model: "user/local-model", creds: all, want: "ollama"},
+		{name: "bare vendor/model with ollama creds only", model: "user/local-model", creds: ollamaOnly, want: "ollama"},
+		{name: "bare vendor/model over unpinned gemini with ollama creds only", provider: "gemini", model: "user/local-model", creds: ollamaOnly, want: "ollama"},
+		{name: "suffixed vendor/model keeps configured ollama", provider: "ollama", model: "acme/code:beta", creds: all, want: "ollama"},
+		{name: "openrouter floor suffix keeps configured ollama", provider: "ollama", model: "qwen/qwen3-coder:floor", creds: all, want: "ollama"},
+		{name: "chained openrouter suffixes switch from ollama to openrouter", provider: "ollama", model: "qwen/qwen3-coder:free:nitro", creds: all, want: "openrouter"},
+		{name: "multi-slash gpt- prefix keeps configured ollama", provider: "ollama", model: "gpt-registry/acme/code", creds: all, want: "ollama"},
+		{name: "openrouter/auto switches from ollama to openrouter", provider: "ollama", model: "openrouter/auto", creds: all, want: "openrouter"},
 
 		// Gemini models run on both Gemini and Vertex AI.
 		{name: "gemini keeps configured vertexai", provider: "vertexai", model: "gemini-3-pro", creds: all, want: "vertexai"},
@@ -100,9 +122,14 @@ func TestResolveProvider(t *testing.T) {
 		{name: "gemini with both creds prefers gemini", provider: "openai", model: "gemini-3-pro", creds: all, want: "gemini"},
 		{name: "models/ prefix", provider: "openai", model: "models/gemini-3-pro", creds: all, want: "gemini"},
 
-		// Names Bark can't place fall back to today's behaviour; Ollama is
-		// never inferred.
+		// Names Bark can't place fall back to today's behaviour; Ollama is never inferred.
 		{name: "unknown keeps configured", provider: "ollama", model: "llama3", creds: all, want: "ollama"},
+		{name: "unknown without provider detects openrouter when only its key is set", model: "llama3", creds: openRouterOnly, want: "openrouter"},
+		{name: "unknown without provider keeps local ollama over openrouter", model: "llama3", creds: ollamaAndOpenRouter, want: "ollama"},
+		{name: "unknown without provider prefers direct provider keys", model: "llama3", creds: all, want: "gemini"},
+		{name: "ollama user/model:8b keeps configured", provider: "ollama", model: "user/llama3:8b", creds: all, want: "ollama"},
+		{name: "ollama user/model:8b keeps local ollama over openrouter", model: "user/llama3:8b", creds: ollamaAndOpenRouter, want: "ollama"},
+		{name: "multi-slash registry path keeps configured", provider: "ollama", model: "hf.co/org/model", creds: all, want: "ollama"},
 		{name: "ollama tag isn't openai", provider: "ollama", model: "gpt-oss:20b", creds: all, want: "ollama"},
 		{name: "unknown without provider detects", model: "llama3", creds: geminiOnly, want: "gemini"},
 		{name: "unknown with nothing configured", model: "llama3", creds: &providerCredentials{}, wantErr: ErrNoProviderConfigured},
@@ -110,6 +137,7 @@ func TestResolveProvider(t *testing.T) {
 		// An inferred provider without credentials is still the answer, so
 		// the error names the key the user needs.
 		{name: "inferred without creds", provider: "gemini", model: "claude-sonnet-5-5", creds: geminiOnly, want: "anthropic"},
+		{name: "inferred openrouter without creds", provider: "gemini", model: "qwen/qwen3-coder", creds: geminiOnly, want: "openrouter"},
 	}
 
 	for _, tt := range tests {
@@ -128,7 +156,7 @@ func TestResolveProvider(t *testing.T) {
 // A dry run prices the call New would make, so Provider must name the same
 // provider without needing its credentials.
 func TestProviderNeedsNoCredentials(t *testing.T) {
-	for _, key := range []string{"GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OLLAMA_HOST", "VERTEXAI_PROJECT_ID", "VERTEXAI_LOCATION"} {
+	for _, key := range []string{"GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OLLAMA_HOST", "VERTEXAI_PROJECT_ID", "VERTEXAI_LOCATION", "BARK_DEMO_MOCK"} {
 		t.Setenv(key, "")
 	}
 
@@ -140,7 +168,9 @@ func TestProviderNeedsNoCredentials(t *testing.T) {
 		wantErr error
 	}{
 		{name: "configured", data: config.Data{LLMProvider: "gemini", LLMModel: "gemini-3.6-flash"}, want: "gemini"},
+		{name: "configured openrouter", data: config.Data{LLMProvider: "openrouter", LLMModel: "qwen/qwen3-coder"}, want: "openrouter"},
 		{name: "inferred from --model", data: config.Data{LLMProvider: "gemini", LLMModel: "gemini-3.6-flash"}, model: "claude-sonnet-5-5", want: "anthropic"},
+		{name: "inferred openrouter from --model", data: config.Data{LLMProvider: "gemini", LLMModel: "gemini-3.6-flash"}, model: "qwen/qwen3-coder", want: "openrouter"},
 		{name: "nothing says", data: config.Data{LLMModel: "llama3"}, wantErr: ErrNoProviderConfigured},
 	}
 	for _, tt := range tests {
@@ -192,4 +222,46 @@ func TestNoModelNamesTheProvider(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewOpenRouter(t *testing.T) {
+	for _, key := range []string{"GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OLLAMA_HOST", "VERTEXAI_PROJECT_ID", "VERTEXAI_LOCATION", "BARK_DEMO_MOCK"} {
+		t.Setenv(key, "")
+	}
+
+	t.Run("missing OPENROUTER_API_KEY", func(t *testing.T) {
+		cfg := config.New("", config.Data{LLMProvider: "openrouter", LLMModel: "qwen/qwen3-coder"})
+		_, _, err := New(context.Background(), cfg)
+		require.ErrorIs(t, err, ErrMissingCredentials)
+		assert.Contains(t, err.Error(), "OPENROUTER_API_KEY")
+	})
+
+	t.Run("configured openrouter succeeds", func(t *testing.T) {
+		t.Setenv("OPENROUTER_API_KEY", "sk-or-v1-fake")
+		cfg := config.New("", config.Data{LLMProvider: "openrouter", LLMModel: "qwen/qwen3-coder"})
+		client, provider, err := New(context.Background(), cfg)
+		require.NoError(t, err)
+		assert.Equal(t, "openrouter", provider)
+		assert.NotNil(t, client)
+	})
+
+	t.Run("inferred from vendor/model without provider", func(t *testing.T) {
+		t.Setenv("GEMINI_API_KEY", "fake")
+		t.Setenv("OPENROUTER_API_KEY", "sk-or-v1-fake")
+		cfg := config.New("", config.Data{LLMModel: "qwen/qwen3-coder"})
+		client, provider, err := New(context.Background(), cfg)
+		require.NoError(t, err)
+		assert.Equal(t, "openrouter", provider)
+		assert.NotNil(t, client)
+	})
+
+	t.Run("inferred from vendor/model missing OPENROUTER_API_KEY", func(t *testing.T) {
+		t.Setenv("GEMINI_API_KEY", "fake")
+		cfg := config.New("", config.Data{LLMProvider: "gemini", LLMModel: "gemini-3-pro"})
+		require.NoError(t, cfg.OverrideProvider(""))
+		cfg.OverrideModel("qwen/qwen3-coder")
+		_, _, err := New(context.Background(), cfg)
+		require.ErrorIs(t, err, ErrMissingCredentials)
+		assert.Contains(t, err.Error(), "OPENROUTER_API_KEY")
+	})
 }
