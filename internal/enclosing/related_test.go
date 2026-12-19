@@ -3589,3 +3589,285 @@ func TestChangedFiles(t *testing.T) {
 
 	assert.Equal(t, map[string]bool{"real.go": true}, changedFiles(diff))
 }
+
+func TestRelated_RustLeavesOutLibraryCalls(t *testing.T) {
+	const cargo = `[package]
+name = "app"
+edition = "2021"
+
+[dependencies]
+serde_json = "1.0"
+reqwest = "0.12"
+`
+	const helper = `pub struct Client;
+
+pub fn from_str(s: &str) -> &str {
+    s
+}
+
+pub fn builder() -> Client {
+    Client
+}
+
+pub fn bind(addr: &str) -> &str {
+    addr
+}
+
+pub fn take(x: &mut i32) -> i32 {
+    *x
+}
+
+pub fn new() -> Client {
+    Client
+}
+`
+	tests := []struct {
+		name string
+		code string
+		line string
+		want []string
+	}{
+		{
+			name: "crate path call does not match repo function",
+			code: "fn run() {\n    serde_json::from_str(\"a\");\n}\n",
+			line: "serde_json::from_str",
+		},
+		{
+			name: "top-level use super glob still leaves out crate path call",
+			code: "use super::*;\n\nfn run() {\n    serde_json::from_str(\"a\");\n}\n",
+			line: "serde_json::from_str",
+		},
+		{
+			name: "crate glob still leaves out crate path call",
+			code: "use proptest::prelude::*;\n\nfn run() {\n    serde_json::from_str(\"a\");\n}\n",
+			line: "serde_json::from_str",
+		},
+		{
+			name: "crate glob still leaves out crate associated function and type",
+			code: "use proptest::prelude::*;\n\nfn run() {\n    reqwest::Client::builder();\n}\n",
+			line: "reqwest::Client::builder()",
+		},
+		{
+			name: "inline mod use super glob leaves out crate path call",
+			code: "mod tests {\n    use super::*;\n    fn t() {\n        serde_json::from_str(\"a\");\n    }\n}\n",
+			line: "serde_json::from_str",
+		},
+		{
+			name: "inline mod use super glob with parent mod of crate name still leaves out path call",
+			code: "mod serde_json;\n\nmod tests {\n    use super::*;\n    fn t() {\n        serde_json::from_str(\"a\");\n    }\n}\n",
+			line: "serde_json::from_str",
+		},
+		{
+			name: "top-level use super glob still matches unqualified repo call",
+			code: "use super::*;\n\nfn run() {\n    from_str(\"a\");\n}\n",
+			line: "from_str(\"a\")",
+			want: []string{"src/helper.rs:3-5 definition of from_str"},
+		},
+		{
+			name: "explicit local mod shadow still matches repo function",
+			code: "mod serde_json;\n\nfn run() {\n    serde_json::from_str(\"a\");\n}\n",
+			line: "serde_json::from_str",
+			want: []string{"src/helper.rs:3-5 definition of from_str"},
+		},
+		{
+			name: "std path call does not match repo function",
+			code: "fn run() {\n    std::net::TcpListener::bind(\"127.0.0.1:0\");\n}\n",
+			line: "TcpListener::bind",
+		},
+		{
+			name: "used std type associated function does not match repo function",
+			code: "use std::net::TcpListener;\n\nfn run() {\n    TcpListener::bind(\"127.0.0.1:0\");\n}\n",
+			line: "TcpListener::bind",
+		},
+		{
+			name: "leading colon std path call does not match repo function",
+			code: "fn run() {\n    ::std::net::TcpListener::bind(\"127.0.0.1:0\");\n}\n",
+			line: "TcpListener::bind",
+		},
+		{
+			name: "core path call does not match repo function",
+			code: "fn run(mut x: i32) {\n    core::mem::take(&mut x);\n}\n",
+			line: "core::mem::take",
+		},
+		{
+			name: "alloc path call with extern crate alloc does not match repo function",
+			code: "extern crate alloc;\n\nfn run() {\n    alloc::vec::Vec::new();\n}\n",
+			line: "alloc::vec::Vec::new",
+		},
+		{
+			name: "used alloc type with extern crate alloc does not match repo function",
+			code: "extern crate alloc;\nuse alloc::vec::Vec;\n\nfn run() {\n    Vec::new();\n}\n",
+			line: "Vec::new",
+		},
+		{
+			name: "extern crate path call does not match repo function",
+			code: "#[macro_use]\nextern crate serde_json;\n\nfn run() {\n    serde_json::from_str(\"a\");\n}\n",
+			line: "serde_json::from_str",
+		},
+		{
+			name: "extern crate alias path call does not match repo function",
+			code: "extern crate serde_json as sj;\n\nfn run() {\n    sj::from_str(\"a\");\n}\n",
+			line: "sj::from_str",
+		},
+		{
+			name: "extern crate self alias still matches repo function",
+			code: "extern crate self as serde_json;\n\nfn run() {\n    serde_json::from_str(\"a\");\n}\n",
+			line: "serde_json::from_str",
+			want: []string{"src/helper.rs:3-5 definition of from_str"},
+		},
+		{
+			name: "std path call alongside opaque glob does not match repo function",
+			code: "use other::*;\n\nfn run() {\n    std::net::TcpListener::bind(\"127.0.0.1:0\");\n}\n",
+			line: "TcpListener::bind",
+		},
+		{
+			name: "used std type alongside opaque glob does not match repo function",
+			code: "use other::*;\nuse std::net::TcpListener;\n\nfn run() {\n    TcpListener::bind(\"127.0.0.1:0\");\n}\n",
+			line: "TcpListener::bind",
+		},
+		{
+			name: "local mod std shadow still matches repo function",
+			code: "mod std;\n\nfn run() {\n    std::net::TcpListener::bind(\"127.0.0.1:0\");\n}\n",
+			line: "TcpListener::bind",
+			want: []string{"src/helper.rs:11-13 definition of bind"},
+		},
+		{
+			name: "local mod std shadow via use still matches repo function",
+			code: "mod std;\nuse std::net::TcpListener;\n\nfn run() {\n    TcpListener::bind(\"127.0.0.1:0\");\n}\n",
+			line: "TcpListener::bind",
+			want: []string{"src/helper.rs:11-13 definition of bind"},
+		},
+		{
+			name: "local struct shadow of used std type still matches repo function",
+			code: "use std::net::TcpListener;\nstruct TcpListener;\n\nfn run() {\n    TcpListener::bind(\"127.0.0.1:0\");\n}\n",
+			line: "TcpListener::bind",
+			want: []string{"src/run.rs:2-2 definition of TcpListener", "src/helper.rs:11-13 definition of bind"},
+		},
+		{
+			name: "aliased repo module named std still matches repo function",
+			code: "use crate::local as std;\nuse std::net::TcpListener;\n\nfn run() {\n    TcpListener::bind(\"127.0.0.1:0\");\n}\n",
+			line: "TcpListener::bind",
+			want: []string{"src/helper.rs:11-13 definition of bind"},
+		},
+		{
+			name: "used crate function does not match repo function",
+			code: "use serde_json::from_str;\n\nfn run() {\n    from_str(\"a\");\n}\n",
+			line: "from_str(\"a\")",
+		},
+		{
+			name: "used crate function alongside opaque glob still leaves out repo function",
+			code: "use other::*;\nuse serde_json::from_str;\n\nfn run() {\n    from_str(\"a\");\n}\n",
+			line: "from_str(\"a\")",
+		},
+		{
+			name: "aliased crate function does not match repo function",
+			code: "use serde_json::from_str as parse;\n\nfn run() {\n    parse(\"a\");\n}\n",
+			line: "parse(\"a\")",
+		},
+		{
+			name: "used crate type associated function does not match repo type or function",
+			code: "use reqwest::Client;\n\nfn run() {\n    Client::builder();\n}\n",
+			line: "Client::builder()",
+		},
+		{
+			name: "crate path associated function does not match repo type or function",
+			code: "fn run() {\n    reqwest::Client::builder();\n}\n",
+			line: "reqwest::Client::builder()",
+		},
+		{
+			name: "repository path call still matches repo function",
+			code: "fn run() {\n    crate::helper::from_str(\"a\");\n}\n",
+			line: "crate::helper::from_str",
+			want: []string{"src/helper.rs:3-5 definition of from_str"},
+		},
+		{
+			name: "local call without crates.io use still matches repo function",
+			code: "fn run() {\n    from_str(\"a\");\n}\n",
+			line: "from_str(\"a\")",
+			want: []string{"src/helper.rs:3-5 definition of from_str"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := fakeRepo{
+				"Cargo.toml":    cargo,
+				"src/helper.rs": helper,
+				"src/run.rs":    tt.code,
+			}
+			line := lineOf(t, tt.code, tt.line)
+
+			got := findRelated(t, repo, addDiff(repo, "src/run.rs", line, line), RelatedOptions{})
+
+			assert.Equal(t, tt.want, labels(got))
+		})
+	}
+}
+
+func TestRelated_RustCallersLeaveOutLibraryCalls(t *testing.T) {
+	const cargo = `[package]
+name = "app"
+edition = "2021"
+
+[dependencies]
+serde_json = "1.0"
+`
+	const helper = `pub fn from_str(s: &str) -> &str {
+    s
+}
+`
+	const libCaller = `fn call_crate() {
+    serde_json::from_str("a");
+}
+`
+	const usedLibCaller = `use serde_json::from_str;
+
+fn call_used_crate() {
+    from_str("a");
+}
+`
+	const globCaller = `use super::*;
+
+fn call_glob_crate() {
+    serde_json::from_str("a");
+}
+`
+	const modGlobCaller = `mod tests {
+    use super::*;
+    fn call_mod_glob_crate() {
+        serde_json::from_str("a");
+    }
+}
+`
+	const stdCaller = `fn call_std() {
+    std::fs::from_str("a");
+}
+`
+	const externCrateCaller = `#[macro_use]
+extern crate serde_json;
+
+fn call_extern_crate() {
+    serde_json::from_str("a");
+}
+`
+	const repoCaller = `fn call_repo() {
+    from_str("a");
+}
+`
+	repo := fakeRepo{
+		"Cargo.toml":                cargo,
+		"src/helper.rs":             helper,
+		"src/lib_caller.rs":         libCaller,
+		"src/used_caller.rs":        usedLibCaller,
+		"src/glob_caller.rs":        globCaller,
+		"src/mod_glob_caller.rs":    modGlobCaller,
+		"src/std_caller.rs":         stdCaller,
+		"src/extern_crate_caller.rs": externCrateCaller,
+		"src/repo_caller.rs":        repoCaller,
+	}
+	line := lineOf(t, helper, "s")
+
+	got := findRelated(t, repo, addDiff(repo, "src/helper.rs", line, line), RelatedOptions{})
+
+	assert.Equal(t, []string{"src/repo_caller.rs:1-3 call_repo calls from_str"}, labels(got))
+}
