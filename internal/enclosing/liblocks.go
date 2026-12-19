@@ -3,7 +3,9 @@ package enclosing
 import (
 	"encoding/json"
 	"maps"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -28,7 +30,7 @@ var (
 // dependencyFiles are the files whose added lines name packages the change
 // adds or re-pins: lockfiles and manifests, and requirements files (see
 // isRequirements).
-var dependencyFiles = set(append(append([]string{"package.json", "pyproject.toml", "Pipfile", "setup.cfg", "setup.py"}, npmLockfiles...), pyLockfiles...)...)
+var dependencyFiles = set(append(append([]string{"package.json", "pyproject.toml", "Pipfile", "setup.cfg", "setup.py", "Cargo.toml", "Cargo.lock"}, npmLockfiles...), pyLockfiles...)...)
 
 // isDependencyFile reports whether p is a lockfile, a manifest or a
 // requirements file.
@@ -1322,7 +1324,7 @@ func (l *libraryLookup) changedPackages(diff string) (changed map[string]bool, k
 	}
 
 	for p, lines := range addedLines(diff) {
-		if !isDependencyFile(p) {
+		if !isDependencyFile(p) || isCargoDependencyFile(p) {
 			continue
 		}
 
@@ -1348,11 +1350,68 @@ func (l *libraryLookup) changedPackages(diff string) (changed map[string]bool, k
 	}
 
 	for p, lines := range deletedLines(diff) {
-		if !isDependencyFile(p) {
+		if !isDependencyFile(p) || isCargoDependencyFile(p) {
 			continue
 		}
+
 		for _, line := range lines {
 			markWords(line)
+		}
+	}
+
+	for _, sec := range cargoDiffSections(diff) {
+		if sec.isCopy || sec.isRename {
+			continue
+		}
+
+		var oldSrc, newSrc []byte
+		var ok bool
+		filePath := sec.newPath
+		if filePath == "" {
+			filePath = sec.oldPath
+		}
+
+		switch {
+		case sec.isDeleted:
+			if len(sec.hunks) != 1 || sec.hunks[0].oldStart != 1 || sec.hunks[0].newStart != 0 || sec.hunks[0].newCount != 0 {
+				known = false
+				continue
+			}
+			oldSrc, ok = reverseApplyHunks(nil, sec.hunks)
+		case sec.isNew:
+			src, err := l.r.read(sec.newPath)
+			if err != nil {
+				known = false
+				continue
+			}
+			newSrc = src
+			ok = true
+		default:
+			src, err := l.r.read(sec.newPath)
+			if err != nil {
+				known = false
+				continue
+			}
+			newSrc = src
+			oldSrc, ok = reverseApplyHunks(newSrc, sec.hunks)
+		}
+		if !ok {
+			known = false
+			continue
+		}
+
+		var names []string
+		if path.Base(filePath) == "Cargo.lock" {
+			names, ok = cargoLockChanged(oldSrc, newSrc)
+		} else {
+			names, ok = cargoTomlChanged(oldSrc, newSrc)
+		}
+		if !ok {
+			known = false
+			continue
+		}
+		for _, name := range names {
+			mark(name)
 		}
 	}
 
@@ -1476,18 +1535,573 @@ type entry struct {
 // continued line is part of; a JSON file's enclosing keys, by its
 // brackets (a Pipfile.lock hash is in "hashes", in its package's key);
 // else the lines a line is nested in by indentation, each above and
-// indented less than the one before.
+// indented less than the one before. Cargo.toml and Cargo.lock are
+// handled by decode-and-compare in changedPackages.
 func entryChains(p string, lines []string) []*entry {
 	switch base := path.Base(p); {
 	case isRequirements(p):
 		return requirementChains(lines)
 	case base == "uv.lock" || base == "poetry.lock" || base == "pdm.lock":
-		return tomlChains(lines)
+		return pyLockChains(lines)
 	case jsonDependencyFiles[base]:
 		return jsonChains(lines)
 	default:
 		return indentChains(lines, base == "yarn.lock")
 	}
+}
+
+func isCargoDependencyFile(p string) bool {
+	base := path.Base(p)
+	return base == "Cargo.toml" || base == "Cargo.lock"
+}
+
+type cargoDiffSection struct {
+	oldPath   string
+	newPath   string
+	isNew     bool
+	isDeleted bool
+	isCopy    bool
+	isRename  bool
+	hunks     []diffHunk
+}
+
+type diffHunk struct {
+	oldStart int
+	oldCount int
+	newStart int
+	newCount int
+	lines    []hunkLine
+}
+
+type hunkLine struct {
+	op   byte
+	text string
+}
+
+func parseHunkHeader(line string) (diffHunk, bool) {
+	rest, ok := strings.CutPrefix(line, "@@ -")
+	if !ok {
+		return diffHunk{}, false
+	}
+	oldPart, rest, ok := strings.Cut(rest, " +")
+	if !ok {
+		return diffHunk{}, false
+	}
+	newPart, _, ok := strings.Cut(rest, " @@")
+	if !ok {
+		return diffHunk{}, false
+	}
+
+	parseRange := func(s string) (start, count int, ok bool) {
+		a, b, hasComma := strings.Cut(s, ",")
+		start, err := strconv.Atoi(a)
+		if err != nil || start < 0 {
+			return 0, 0, false
+		}
+		if !hasComma {
+			return start, 1, true
+		}
+		count, err = strconv.Atoi(b)
+		if err != nil || count < 0 {
+			return 0, 0, false
+		}
+		return start, count, true
+	}
+
+	os, oc, ok := parseRange(oldPart)
+	if !ok {
+		return diffHunk{}, false
+	}
+	ns, nc, ok := parseRange(newPart)
+	if !ok {
+		return diffHunk{}, false
+	}
+	return diffHunk{
+		oldStart: os,
+		oldCount: oc,
+		newStart: ns,
+		newCount: nc,
+	}, true
+}
+
+func cargoDiffSections(diff string) []cargoDiffSection {
+	var sections []cargoDiffSection
+	var cur *cargoDiffSection
+	var curHunk *diffHunk
+	inHunk := false
+
+	flushHunk := func() {
+		if cur != nil && curHunk != nil {
+			cur.hunks = append(cur.hunks, *curHunk)
+			curHunk = nil
+		}
+	}
+	flushSection := func() {
+		flushHunk()
+		if cur != nil && (isCargoDependencyFile(cur.newPath) || isCargoDependencyFile(cur.oldPath)) {
+			sections = append(sections, *cur)
+		}
+		cur = nil
+		inHunk = false
+	}
+
+	for l := range strings.SplitSeq(diff, "\n") {
+		if strings.HasPrefix(l, "diff --git ") {
+			flushSection()
+			cur = &cargoDiffSection{}
+			continue
+		}
+		if cur == nil {
+			continue
+		}
+		if !inHunk {
+			switch {
+			case strings.HasPrefix(l, "new file mode "):
+				cur.isNew = true
+			case strings.HasPrefix(l, "deleted file mode "):
+				cur.isDeleted = true
+			case strings.HasPrefix(l, "copy from "):
+				cur.isCopy = true
+			case strings.HasPrefix(l, "rename from "):
+				cur.isRename = true
+			case strings.HasPrefix(l, "--- "):
+				raw := strings.TrimPrefix(l, "--- ")
+				if raw == "/dev/null" {
+					cur.isNew = true
+				} else {
+					cur.oldPath = strings.TrimPrefix(NewFilePath("+++ "+raw), "a/")
+				}
+			case strings.HasPrefix(l, "+++ "):
+				raw := strings.TrimPrefix(l, "+++ ")
+				if raw == "/dev/null" {
+					cur.isDeleted = true
+				} else {
+					cur.newPath = NewFilePath(l)
+				}
+			case strings.HasPrefix(l, "@@ "):
+				inHunk = true
+				if h, ok := parseHunkHeader(l); ok {
+					curHunk = &h
+				} else {
+					curHunk = &diffHunk{oldCount: -1, newCount: -1}
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(l, "@@ ") {
+			flushHunk()
+			if h, ok := parseHunkHeader(l); ok {
+				curHunk = &h
+			} else {
+				curHunk = &diffHunk{oldCount: -1, newCount: -1}
+			}
+			continue
+		}
+		if curHunk == nil || l == "" || strings.HasPrefix(l, `\`) {
+			continue
+		}
+		if op := l[0]; op == ' ' || op == '+' || op == '-' {
+			curHunk.lines = append(curHunk.lines, hunkLine{op: op, text: l[1:]})
+		}
+	}
+	flushSection()
+	return sections
+}
+
+func reverseApplyHunks(newSrc []byte, hunks []diffHunk) ([]byte, bool) {
+	text := string(newSrc)
+	trailingNL := strings.HasSuffix(text, "\n")
+	if trailingNL {
+		text = strings.TrimSuffix(text, "\n")
+	}
+	var newLines []string
+	if text != "" {
+		newLines = strings.Split(text, "\n")
+	}
+
+	var oldLines []string
+	cursor := 0
+	for _, h := range hunks {
+		if h.oldCount < 0 || h.newCount < 0 {
+			return nil, false
+		}
+		target := h.newStart - 1
+		if h.newCount == 0 {
+			target = h.newStart
+		}
+		if target < cursor || target > len(newLines) {
+			return nil, false
+		}
+		oldLines = append(oldLines, newLines[cursor:target]...)
+		newIdx := target
+		seenOld := 0
+		seenNew := 0
+		for _, hl := range h.lines {
+			switch hl.op {
+			case ' ':
+				if newIdx >= len(newLines) || newLines[newIdx] != hl.text {
+					return nil, false
+				}
+				oldLines = append(oldLines, hl.text)
+				newIdx++
+				seenOld++
+				seenNew++
+			case '+':
+				if newIdx >= len(newLines) || newLines[newIdx] != hl.text {
+					return nil, false
+				}
+				newIdx++
+				seenNew++
+			case '-':
+				oldLines = append(oldLines, hl.text)
+				seenOld++
+			default:
+				return nil, false
+			}
+		}
+		if seenOld != h.oldCount || seenNew != h.newCount {
+			return nil, false
+		}
+		cursor = newIdx
+	}
+	oldLines = append(oldLines, newLines[cursor:]...)
+
+	out := strings.Join(oldLines, "\n")
+	if trailingNL && out != "" {
+		out += "\n"
+	}
+	return []byte(out), true
+}
+
+type cargoLockOwner struct {
+	name    string
+	version string
+	source  string
+}
+
+func cargoLockChanged(oldSrc, newSrc []byte) ([]string, bool) {
+	oldPkgs, oldEdges, oldMeta, ok := cargoLockPackageSets(oldSrc)
+	if !ok {
+		return nil, false
+	}
+	newPkgs, newEdges, newMeta, ok := cargoLockPackageSets(newSrc)
+	if !ok {
+		return nil, false
+	}
+	if oldMeta != newMeta {
+		return nil, false
+	}
+
+	seen := map[string]bool{}
+	var out []string
+	add := func(name string) {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	markEdgeDiff := func(owner cargoLockOwner) {
+		od := oldEdges[owner]
+		nd := newEdges[owner]
+		for edge := range od {
+			if !nd[edge] {
+				depName, _, _ := parseCargoLockDep(edge)
+				add(depName)
+			}
+		}
+		for edge := range nd {
+			if !od[edge] {
+				depName, _, _ := parseCargoLockDep(edge)
+				add(depName)
+			}
+		}
+	}
+
+	for name, newSet := range newPkgs {
+		if !maps.Equal(oldPkgs[name], newSet) {
+			add(name)
+		}
+	}
+	for name := range oldPkgs {
+		if _, exists := newPkgs[name]; !exists {
+			add(name)
+		}
+	}
+	for owner := range newEdges {
+		if !maps.Equal(oldEdges[owner], newEdges[owner]) {
+			markEdgeDiff(owner)
+		}
+	}
+	for owner := range oldEdges {
+		if _, exists := newEdges[owner]; !exists {
+			markEdgeDiff(owner)
+		}
+	}
+	return out, true
+}
+
+func cargoLockPackageSets(src []byte) (pkgs map[string]map[string]bool, edges map[cargoLockOwner]map[string]bool, meta string, ok bool) {
+	pkgs = map[string]map[string]bool{}
+	edges = map[cargoLockOwner]map[string]bool{}
+	if len(strings.TrimSpace(string(src))) == 0 {
+		return pkgs, edges, "", true
+	}
+
+	var doc map[string]any
+	if err := toml.Unmarshal(src, &doc); err != nil {
+		return nil, nil, "", false
+	}
+	if rawMeta, exists := doc["metadata"]; exists {
+		b, err := json.Marshal(rawMeta)
+		if err != nil {
+			return nil, nil, "", false
+		}
+		meta = string(b)
+	}
+	rawPkgs, exists := doc["package"]
+	if !exists {
+		return pkgs, edges, meta, true
+	}
+	pkgSlice, ok := rawPkgs.([]any)
+	if !ok {
+		return nil, nil, "", false
+	}
+
+	for _, item := range pkgSlice {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, nil, "", false
+		}
+		name, ok := m["name"].(string)
+		if !ok || name == "" {
+			return nil, nil, "", false
+		}
+		sig, ver, pkgSrc, deps, ok := cargoLockEntrySig(m)
+		if !ok {
+			return nil, nil, "", false
+		}
+		if pkgs[name] == nil {
+			pkgs[name] = map[string]bool{}
+		}
+		pkgs[name][sig] = true
+		if len(deps) > 0 {
+			owner := cargoLockOwner{
+				name:    name,
+				version: ver,
+				source:  pkgSrc,
+			}
+			if edges[owner] == nil {
+				edges[owner] = map[string]bool{}
+			}
+			for _, d := range deps {
+				edges[owner][d] = true
+			}
+		}
+	}
+	return pkgs, edges, meta, true
+}
+
+func cargoLockEntrySig(m map[string]any) (sig, ver, src string, deps []string, ok bool) {
+	strField := func(k string) (string, bool) {
+		v, ok := m[k]
+		if !ok {
+			return "", true
+		}
+		s, ok := v.(string)
+		return s, ok
+	}
+	ver, ok = strField("version")
+	if !ok {
+		return "", "", "", nil, false
+	}
+	src, ok = strField("source")
+	if !ok {
+		return "", "", "", nil, false
+	}
+	sum, ok := strField("checksum")
+	if !ok {
+		return "", "", "", nil, false
+	}
+
+	if rawDeps, exists := m["dependencies"]; exists {
+		ds, ok := rawDeps.([]any)
+		if !ok {
+			return "", "", "", nil, false
+		}
+		deps = make([]string, 0, len(ds))
+		for _, d := range ds {
+			s, ok := d.(string)
+			if !ok {
+				return "", "", "", nil, false
+			}
+			deps = append(deps, s)
+		}
+		slices.Sort(deps)
+	}
+
+	b, err := json.Marshal(struct {
+		Version      string   `json:"version"`
+		Source       string   `json:"source"`
+		Checksum     string   `json:"checksum"`
+		Dependencies []string `json:"dependencies"`
+	}{
+		Version:      ver,
+		Source:       src,
+		Checksum:     sum,
+		Dependencies: deps,
+	})
+	if err != nil {
+		return "", "", "", nil, false
+	}
+	return string(b), ver, src, deps, true
+}
+
+type cargoDepEntry struct {
+	key  string
+	pkg  string
+	json string
+}
+
+func cargoTomlChanged(oldSrc, newSrc []byte) ([]string, bool) {
+	oldEntries, oldReplace, ok := cargoTomlDepEntries(oldSrc)
+	if !ok {
+		return nil, false
+	}
+	newEntries, newReplace, ok := cargoTomlDepEntries(newSrc)
+	if !ok {
+		return nil, false
+	}
+	if oldReplace != newReplace {
+		return nil, false
+	}
+
+	seen := map[string]bool{}
+	var out []string
+	add := func(name string) {
+		if name != "" && !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+
+	for id, ne := range newEntries {
+		oe, exists := oldEntries[id]
+		if !exists || oe.json != ne.json {
+			add(ne.key)
+			add(ne.pkg)
+			if exists {
+				add(oe.pkg)
+			}
+		}
+	}
+	for id, oe := range oldEntries {
+		if _, exists := newEntries[id]; !exists {
+			add(oe.key)
+			add(oe.pkg)
+		}
+	}
+	return out, true
+}
+
+func cargoTomlDepEntries(src []byte) (entries map[string]cargoDepEntry, replace string, ok bool) {
+	entries = map[string]cargoDepEntry{}
+	if len(strings.TrimSpace(string(src))) == 0 {
+		return entries, "", true
+	}
+
+	var doc map[string]any
+	if err := toml.Unmarshal(src, &doc); err != nil {
+		return nil, "", false
+	}
+
+	addTable := func(prefix string, raw any) {
+		tbl, ok := raw.(map[string]any)
+		if !ok {
+			return
+		}
+		for k, v := range tbl {
+			b, err := json.Marshal(v)
+			if err != nil {
+				continue
+			}
+			pkg := ""
+			if vm, ok := v.(map[string]any); ok {
+				if p, ok := vm["package"].(string); ok {
+					pkg = p
+				}
+			}
+			id := prefix + "\x00" + k
+			entries[id] = cargoDepEntry{
+				key:  k,
+				pkg:  pkg,
+				json: string(b),
+			}
+		}
+	}
+
+	hasMixedAliases := func(tbl map[string]any) bool {
+		_, hasDevHyphen := tbl["dev-dependencies"]
+		_, hasDevUnder := tbl["dev_dependencies"]
+		if hasDevHyphen && hasDevUnder {
+			return true
+		}
+		_, hasBuildHyphen := tbl["build-dependencies"]
+		_, hasBuildUnder := tbl["build_dependencies"]
+		return hasBuildHyphen && hasBuildUnder
+	}
+	if hasMixedAliases(doc) {
+		return nil, "", false
+	}
+
+	depTables := []struct {
+		raw   string
+		canon string
+	}{
+		{raw: "dependencies", canon: "dependencies"},
+		{raw: "dev-dependencies", canon: "dev-dependencies"},
+		{raw: "dev_dependencies", canon: "dev-dependencies"},
+		{raw: "build-dependencies", canon: "build-dependencies"},
+		{raw: "build_dependencies", canon: "build-dependencies"},
+	}
+	for _, dt := range depTables {
+		if raw, ok := doc[dt.raw]; ok {
+			addTable(dt.canon, raw)
+		}
+	}
+	if ws, ok := doc["workspace"].(map[string]any); ok {
+		if raw, ok := ws["dependencies"]; ok {
+			addTable("workspace.dependencies", raw)
+		}
+	}
+	if target, ok := doc["target"].(map[string]any); ok {
+		for tgtName, rawTgt := range target {
+			tgtTbl, ok := rawTgt.(map[string]any)
+			if !ok {
+				continue
+			}
+			if hasMixedAliases(tgtTbl) {
+				return nil, "", false
+			}
+			for _, dt := range depTables {
+				if raw, ok := tgtTbl[dt.raw]; ok {
+					addTable("target."+tgtName+"."+dt.canon, raw)
+				}
+			}
+		}
+	}
+	if patch, ok := doc["patch"].(map[string]any); ok {
+		for regName, rawReg := range patch {
+			addTable("patch."+regName, rawReg)
+		}
+	}
+	if raw, ok := doc["replace"]; ok {
+		b, err := json.Marshal(raw)
+		if err != nil {
+			return nil, "", false
+		}
+		replace = string(b)
+	}
+	return entries, replace, true
 }
 
 // jsonDependencyFiles are the dependency files that are JSON (bun.lock's
@@ -1509,9 +2123,9 @@ func requirementChains(lines []string) []*entry {
 	return out
 }
 
-// tomlChains gives each line from a [[package]] table to the next the
+// pyLockChains gives each line from a [[package]] table to the next the
 // table's name.
-func tomlChains(lines []string) []*entry {
+func pyLockChains(lines []string) []*entry {
 	out := make([]*entry, len(lines))
 	var cur *entry
 	for i, line := range lines {
@@ -2317,4 +2931,254 @@ func (r *related) cargoCrate(from, ident string) (string, bool) {
 	}
 	name, ok := r.cargoCrates(from)[ident]
 	return name, ok
+}
+
+// Cargo.lock parsing and dependency-edge resolution.
+
+const (
+	cratesIOGitSource    = "registry+https://github.com/rust-lang/crates.io-index"
+	cratesIOSparseSource = "sparse+https://index.crates.io/"
+)
+
+// isCratesIOSource reports whether source names crates.io's git or sparse index.
+func isCratesIOSource(source string) bool {
+	return source == cratesIOGitSource || source == cratesIOSparseSource
+}
+
+// cargoLockPkg is one [[package]] entry from Cargo.lock.
+type cargoLockPkg struct {
+	Name         string   `toml:"name"`
+	Version      string   `toml:"version"`
+	Source       string   `toml:"source"`
+	Checksum     string   `toml:"checksum"`
+	Dependencies []string `toml:"dependencies"`
+}
+
+// cargoLock holds a parsed Cargo.lock indexed by package name.
+type cargoLock struct {
+	Packages []cargoLockPkg `toml:"package"`
+	byName   map[string][]*cargoLockPkg
+}
+
+var (
+	cargoCrateName    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
+	cargoCrateVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$`)
+)
+
+// validCargoCrate reports whether name and version are plain crates.io
+// directory components with no path traversal.
+func validCargoCrate(name, version string) bool {
+	return cargoCrateName.MatchString(name) &&
+		cargoCrateVersion.MatchString(version) &&
+		!strings.Contains(name, "..") &&
+		!strings.Contains(version, "..")
+}
+
+// parseCargoLockDep parses a Cargo.lock dependencies entry:
+//   - "name"
+//   - "name version"
+//   - "name version (source)"
+func parseCargoLockDep(entry string) (name, version, source string) {
+	fields := strings.Fields(entry)
+	if len(fields) == 0 {
+		return "", "", ""
+	}
+	name = fields[0]
+	if len(fields) >= 2 {
+		version = fields[1]
+	}
+	if len(fields) >= 3 && strings.HasPrefix(fields[2], "(") && strings.HasSuffix(fields[2], ")") {
+		source = strings.TrimSuffix(strings.TrimPrefix(fields[2], "("), ")")
+	}
+	return name, version, source
+}
+
+// loadCargoLock reads, parses and caches the Cargo.lock at p.
+func (l *libraryLookup) loadCargoLock(p string) *cargoLock {
+	if l.cargoLocks == nil {
+		l.cargoLocks = map[string]*cargoLock{}
+	}
+	if cached, ok := l.cargoLocks[p]; ok {
+		return cached
+	}
+	l.cargoLocks[p] = nil
+
+	src, err := l.r.read(p)
+	if err != nil {
+		return nil
+	}
+
+	var lock cargoLock
+	if err := toml.Unmarshal(src, &lock); err != nil {
+		return nil
+	}
+	lock.byName = map[string][]*cargoLockPkg{}
+	for i := range lock.Packages {
+		pkg := &lock.Packages[i]
+		if pkg.Name != "" {
+			lock.byName[pkg.Name] = append(lock.byName[pkg.Name], pkg)
+		}
+	}
+
+	l.cargoLocks[p] = &lock
+	return &lock
+}
+
+// cargoConfigReplacesCratesIO reports whether a Cargo config TOML document is
+// malformed or replaces crates-io with another source.
+func cargoConfigReplacesCratesIO(src []byte) bool {
+	var parsed struct {
+		Source map[string]struct {
+			ReplaceWith string `toml:"replace-with"`
+		} `toml:"source"`
+	}
+	if toml.Unmarshal(src, &parsed) != nil {
+		return true
+	}
+	rw := strings.TrimSpace(parsed.Source["crates-io"].ReplaceWith)
+	return rw != "" && rw != "crates-io"
+}
+
+// cargoVendored reports whether any .cargo/config.toml or .cargo/config
+// between startDir and the repository root (or wsDir when outside), or
+// $CARGO_HOME/config.toml or $CARGO_HOME/config, replaces crates-io with
+// another source.
+func (l *libraryLookup) cargoVendored(startDir, wsDir string) bool {
+	dirs := []string{}
+	for d := startDir; ; d = path.Dir(d) {
+		dirs = append(dirs, d)
+		if d == "." || d == "/" {
+			break
+		}
+	}
+	if wsDir != "" && !slices.Contains(dirs, wsDir) {
+		dirs = append(dirs, wsDir)
+	}
+
+	for _, d := range dirs {
+		for _, cfg := range []string{".cargo/config", ".cargo/config.toml"} {
+			src, err := l.r.read(path.Join(d, cfg))
+			if err != nil {
+				continue
+			}
+			if cargoConfigReplacesCratesIO(src) {
+				return true
+			}
+			break
+		}
+	}
+
+	if l.cargoHome != "" {
+		for _, cfg := range []string{"config", "config.toml"} {
+			p := filepath.Join(l.cargoHome, cfg)
+			if _, err := os.Lstat(p); err != nil {
+				continue
+			}
+			src, ok := readInside(l.cargoHome, p)
+			if !ok || cargoConfigReplacesCratesIO(src) {
+				return true
+			}
+			break
+		}
+	}
+
+	return false
+}
+
+// cargoLockFor returns the Cargo.lock governing from, the parsed lockfile,
+// and the unique local [[package]] entry for from's crate.
+func (l *libraryLookup) cargoLockFor(from string) (lockPath string, lock *cargoLock, rootPkg *cargoLockPkg) {
+	pkgDir, pkg := l.r.nearestCargoPackage(from)
+	if pkg == nil || pkg.Package == nil || pkg.Package.Name == "" {
+		return "", nil, nil
+	}
+
+	wsDir, _, hasWS := l.r.cargoWorkspaceRoot(pkgDir, pkg)
+	if l.cargoVendored(pkgDir, wsDir) {
+		return "", nil, nil
+	}
+
+	if hasWS {
+		p := path.Join(wsDir, "Cargo.lock")
+		if lk := l.loadCargoLock(p); lk != nil {
+			lockPath, lock = p, lk
+		}
+	} else {
+		p := path.Join(pkgDir, "Cargo.lock")
+		if lk := l.loadCargoLock(p); lk != nil {
+			lockPath, lock = p, lk
+		}
+	}
+	if lock == nil {
+		return "", nil, nil
+	}
+
+	var locals []*cargoLockPkg
+	for _, p := range lock.byName[pkg.Package.Name] {
+		if p.Source == "" {
+			locals = append(locals, p)
+		}
+	}
+	if len(locals) != 1 {
+		return "", nil, nil
+	}
+
+	return lockPath, lock, locals[0]
+}
+
+// resolveCargoLockDep resolves pkgName through parent's dependencies list
+// in lock. Returns nil if missing, ambiguous, non-crates.io, or invalid.
+func resolveCargoLockDep(lock *cargoLock, parent *cargoLockPkg, pkgName string) *cargoLockPkg {
+	if lock == nil || parent == nil || pkgName == "" {
+		return nil
+	}
+
+	var matched []*cargoLockPkg
+	seen := map[*cargoLockPkg]bool{}
+	cands := lock.byName[pkgName]
+	for _, entry := range parent.Dependencies {
+		name, ver, src := parseCargoLockDep(entry)
+		if name != pkgName {
+			continue
+		}
+		if ver == "" {
+			if len(cands) != 1 {
+				return nil
+			}
+			p := cands[0]
+			if !seen[p] {
+				seen[p] = true
+				matched = append(matched, p)
+			}
+			continue
+		}
+		var edgeMatches []*cargoLockPkg
+		for _, p := range cands {
+			if p.Version == ver && (src == "" || p.Source == src) {
+				edgeMatches = append(edgeMatches, p)
+			}
+		}
+		if len(edgeMatches) != 1 {
+			return nil
+		}
+		p := edgeMatches[0]
+		if !seen[p] {
+			seen[p] = true
+			matched = append(matched, p)
+		}
+	}
+
+	if len(matched) != 1 {
+		return nil
+	}
+	p := matched[0]
+	if !isCratesIOSource(p.Source) || !validCargoCrate(p.Name, p.Version) {
+		return nil
+	}
+	return p
+}
+
+// cargoPkgChanged reports whether the change adds or re-pins the Cargo crate name.
+func (l *libraryLookup) cargoPkgChanged(name string) bool {
+	return l.pkgChanged(name) || l.pkgChanged(pinName(name, true))
 }
