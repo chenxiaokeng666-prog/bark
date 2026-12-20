@@ -752,23 +752,48 @@ func prDiff(ctx context.Context, prNumber string, rules ignoreRules) (diff strin
 	return diff, ignored, removed, nil
 }
 
-var diffFileHeaderRe = regexp.MustCompile(`^diff --git a/.+ b/(.+)$`)
+var diffFileHeaderRe = regexp.MustCompile(`^diff --git a/(.+) b/(.+)$`)
 
-// filterDiff removes the file sections of a unified git diff whose path the
+// isDiffBodyStart reports whether line begins the hunk or binary payload of
+// a file section after its diff --git / mode / rename header lines.
+func isDiffBodyStart(line string) bool {
+	return strings.HasPrefix(line, "--- ") ||
+		strings.HasPrefix(line, "+++ ") ||
+		strings.HasPrefix(line, "@@ ") ||
+		strings.HasPrefix(line, "Binary files ") ||
+		line == "GIT binary patch"
+}
+
+// filterDiff removes the file sections of a unified git diff whose paths the
 // rules ignore, and returns what's left, the paths it removed and their
-// sections.
+// sections. When a reviewed file is renamed to an ignored path, its header
+// lines (diff --git, similarity index, rename from/to, etc.) are kept so
+// the review still sees that the reviewed file moved out of view.
 func filterDiff(diff string, rules ignoreRules) (string, []string, string) {
 	lines := strings.Split(diff, "\n")
 	out := make([]string, 0, len(lines))
 	var ignored, removed []string
 	skip := false
+	headersOnly := false
 
 	for _, line := range lines {
 		if m := diffFileHeaderRe.FindStringSubmatch(line); m != nil {
-			skip = rules.matches(m[1])
-			if skip {
-				ignored = append(ignored, m[1])
+			oldIgnored := rules.matches(m[1])
+			newIgnored := rules.matches(m[2])
+			headersOnly = false
+			if oldIgnored && newIgnored {
+				skip = true
+				ignored = append(ignored, m[2])
+			} else if newIgnored {
+				skip = false
+				headersOnly = true
+				ignored = append(ignored, m[2])
+			} else {
+				skip = false
 			}
+		} else if headersOnly && isDiffBodyStart(line) {
+			skip = true
+			headersOnly = false
 		}
 		if skip {
 			removed = append(removed, line)
